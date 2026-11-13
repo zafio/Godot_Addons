@@ -12,7 +12,10 @@ const RADIUS := 115.0       # distance from centre to each item (unscaled)
 const DEAD_ZONE := 22.0     # no item is picked inside this radius (unscaled)
 
 ## [{slot:int, id:StringName, label:String, toggle:bool, active:bool, enabled:bool}]
+## Several items can share a slot (like a column in a Blender pie): they're
+## stacked, and you point at the one you want.
 var items: Array = []
+var _rects: Array[Rect2] = []  # same order as items
 var center := Vector2.ZERO
 var hovered_id: StringName = &""
 
@@ -37,6 +40,7 @@ func open(at: Vector2, new_items: Array) -> void:
 		clampf(at.x, m + 90.0 * _s, maxf(m, r.size.x - m - 90.0 * _s)),
 		clampf(at.y, m, maxf(m, r.size.y - m)))
 	hovered_id = &""
+	_layout()
 	visible = true
 	update_hover()
 
@@ -47,11 +51,18 @@ func close() -> void:
 
 
 func update_hover() -> void:
-	var v := get_local_mouse_position() - center
+	var mouse := get_local_mouse_position()
+	var v := mouse - center
 	var new_id: StringName = &""
-	if v.length() >= DEAD_ZONE * _s:
-		# Pick the item whose direction is closest to the mouse direction (Blender behaviour).
+	# Right over a button: that one.
+	for i in items.size():
+		if items[i].get("enabled", true) and _rects[i].grow(2.0 * _s).has_point(mouse):
+			new_id = items[i].id
+	if new_id == &"" and v.length() >= DEAD_ZONE * _s:
+		# Otherwise the slot whose direction is closest to the mouse direction
+		# (Blender behaviour); in a shared slot, the button nearest the mouse.
 		var dir := v.normalized()
+		var best_slot := -1
 		var best := -2.0
 		for it in items:
 			if not it.get("enabled", true):
@@ -59,7 +70,22 @@ func update_hover() -> void:
 			var d := dir.dot(DIRS[it.slot])
 			if d > best:
 				best = d
-				new_id = it.id
+				best_slot = it.slot
+		# A shared slot's direction range is split top to bottom between its
+		# buttons: point a bit higher for the upper one, lower for the lower one.
+		var column: Array[int] = []
+		for i in items.size():
+			if items[i].slot == best_slot and items[i].get("enabled", true):
+				column.append(i)
+		if column.size() == 1:
+			new_id = items[column[0]].id
+		elif column.size() > 1:
+			column.sort_custom(func(x, y): return _rects[x].position.y < _rects[y].position.y)
+			var a := DIRS[best_slot].angle()
+			var y0 := sin(a - PI / 8.0)
+			var y1 := sin(a + PI / 8.0)
+			var f := clampf((dir.y - minf(y0, y1)) / maxf(absf(y1 - y0), 0.001), 0.0, 0.999)
+			new_id = items[column[int(f * column.size())]].id
 	if new_id != hovered_id:
 		hovered_id = new_id
 	queue_redraw()
@@ -85,25 +111,47 @@ func _draw() -> void:
 		var ang := (mouse - center).angle()
 		draw_arc(center, ring_r, ang - 0.55, ang + 0.55, 16, accent, 4.0 * _s, true)
 
+	for i in items.size():
+		_draw_item(items[i], _rects[i], font, font_size, accent, text_col, panel)
+
+
+## Button rects. Buttons sharing a slot are stacked in a column centred on the
+## slot's anchor, in the order given.
+func _layout() -> void:
+	var font := get_theme_default_font()
+	var font_size := get_theme_default_font_size()
+	var pad := Vector2(12.0, 6.0) * _s
+	var gap := 4.0 * _s
+	var sizes: Array[Vector2] = []
+	var column_h := {}  # slot -> total height
 	for it in items:
-		_draw_item(it, font, font_size, accent, text_col, panel)
+		var text_size := font.get_string_size(it.label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size)
+		var dot_w := 16.0 * _s if it.get("toggle", false) else 0.0
+		var size := Vector2(text_size.x + dot_w, text_size.y) + pad * 2.0
+		sizes.append(size)
+		column_h[it.slot] = column_h.get(it.slot, -gap) + size.y + gap
+	_rects.clear()
+	var next_y := {}  # slot -> top of the next button
+	for i in items.size():
+		var it: Dictionary = items[i]
+		var dir: Vector2 = DIRS[it.slot]
+		var anchor := center + dir * RADIUS * _s
+		var size := sizes[i]
+		var y: float = next_y.get(it.slot, anchor.y - column_h[it.slot] * 0.5)
+		next_y[it.slot] = y + size.y + gap
+		var x := anchor.x - size.x * 0.5
+		if dir.x > 0.3:
+			x = anchor.x - 8.0 * _s
+		elif dir.x < -0.3:
+			x = anchor.x - size.x + 8.0 * _s
+		_rects.append(Rect2(Vector2(x, y), size))
 
 
-func _draw_item(it: Dictionary, font: Font, font_size: int, accent: Color, text_col: Color, panel: Color) -> void:
-	var dir: Vector2 = DIRS[it.slot]
-	var anchor := center + dir * RADIUS * _s
-	var label: String = it.label
-	var text_size := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size)
+func _draw_item(it: Dictionary, rect: Rect2, font: Font, font_size: int, accent: Color, text_col: Color, panel: Color) -> void:
+	var size := rect.size
 	var pad := Vector2(12.0, 6.0) * _s
 	var dot_w := 16.0 * _s if it.get("toggle", false) else 0.0
-	var size := Vector2(text_size.x + dot_w, text_size.y) + pad * 2.0
-
-	var pos := Vector2(anchor.x - size.x * 0.5, anchor.y - size.y * 0.5)
-	if dir.x > 0.3:
-		pos.x = anchor.x - 8.0 * _s
-	elif dir.x < -0.3:
-		pos.x = anchor.x - size.x + 8.0 * _s
-	var rect := Rect2(pos, size)
+	var label: String = it.label
 
 	var hovered: bool = it.id == hovered_id
 	var enabled: bool = it.get("enabled", true)

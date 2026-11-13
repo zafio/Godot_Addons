@@ -11,7 +11,8 @@ extends EditorPlugin
 ##   SW Shadeless + Wireframe  Godot's Unshaded mode with a wireframe drawn on top
 ##   NW Shadeless              Godot's Unshaded display mode
 ##   E  Solid                  grey clay look of Godot's Display Lighting on a dark grey background; lit like the current view
-##   NE Preview Sun + Env      the 3D toolbar's sun and environment toggles together
+##   NE Preview Sunlight       the 3D toolbar's sun toggle        } two buttons in one slot:
+##      Preview Environment    the 3D toolbar's environment toggle } point at the one you want
 ##   SE Display Normal         Godot's own View > Display Normal, on every viewport
 ##   S  Frame Selected         focus + zoom so the selection fills the view
 ##
@@ -280,14 +281,20 @@ func _close_pie() -> void:
 
 
 func _pie_items() -> Array:
+	var sun := _sun_button()
+	var env := _env_button()
 	return [
 		{ slot = 2, id = &"overlays", label = "Overlays", toggle = true, active = _overlays_on() },
 		{ slot = 4, id = &"flat_wire", label = "Wireframe", toggle = true, active = _shade == Shade.FLAT_WIRE },
 		{ slot = 5, id = &"unlit_wire", label = "Shadeless + Wireframe", toggle = true, active = _shade == Shade.UNLIT_WIRE },
 		{ slot = 3, id = &"unlit", label = "Shadeless", toggle = true, active = _shade == Shade.UNLIT },
 		{ slot = 0, id = &"solid", label = "Solid", toggle = true, active = _shade == Shade.SOLID },
-		{ slot = 1, id = &"preview", label = "Preview Sun + Env", toggle = true,
-			active = _previews_on(), enabled = not _preview_buttons().is_empty() },
+		{ slot = 1, id = &"sun", label = "Preview Sunlight", toggle = true,
+			active = sun != null and sun.button_pressed and not sun.disabled,
+			enabled = sun != null and not sun.disabled },
+		{ slot = 1, id = &"env", label = "Preview Environment", toggle = true,
+			active = env != null and env.button_pressed and not env.disabled,
+			enabled = env != null and not env.disabled },
 		{ slot = 7, id = &"display_normal", label = "Display Normal", toggle = true,
 			active = _is_display_normal() },
 		{ slot = 6, id = &"frame", label = "Frame Selected", toggle = false },
@@ -301,7 +308,8 @@ func _activate(id: StringName) -> void:
 		&"unlit_wire": _toggle_shade(Shade.UNLIT_WIRE)
 		&"unlit": _toggle_shade(Shade.UNLIT)
 		&"solid": _toggle_shade(Shade.SOLID)
-		&"preview": _toggle_previews()
+		&"sun": _toggle_sun()
+		&"env": _toggle_env()
 		&"display_normal": _display_normal()
 		&"frame": _frame_selected(_pie_viewport)
 
@@ -732,47 +740,30 @@ func _restore_env() -> void:
 
 
 # ==========================================================================
-# NE — Preview sunlight + preview environment (the 3D toolbar buttons)
-#
-# One item for both. Godot disables a button when the scene has its own
-# DirectionalLight3D / WorldEnvironment; that one is left alone.
-#   Not all usable ones on -> turn them all on.
-#   All on                 -> turn them all off.
+# NE — Preview sunlight / preview environment (the 3D toolbar buttons)
 
-func _toggle_previews() -> void:
-	var buttons := _preview_buttons()
-	if buttons.is_empty():
-		if _sun_button() == null and _env_button() == null:
-			_toast("View Pie: couldn't find the preview sunlight / environment buttons.")
-		else:
-			_toast("Preview sunlight and environment are disabled because the scene has its own DirectionalLight3D and WorldEnvironment.")
-		return
-	var on := not _previews_on()
-	var sun := _sun_button()
-	var env := _env_button()
-	if sun in buttons and _snap_sun == null:
-		_snap_sun = sun.button_pressed
-	if env in buttons and _snap_env == null:
-		_snap_env = env.button_pressed
-	for b: Button in buttons:
-		_set_toolbar_toggle(b, on)
+func _toggle_sun() -> void:
+	var b := _sun_button()
+	if b == null:
+		_toast("View Pie: couldn't find the preview sunlight button.")
+	elif b.disabled:
+		_toast("Preview sunlight is disabled because the scene has a DirectionalLight3D.")
+	else:
+		if _snap_sun == null:
+			_snap_sun = b.button_pressed
+		_set_toolbar_toggle(b, not b.button_pressed)
 
 
-## The preview buttons that can be toggled right now (found and not disabled).
-func _preview_buttons() -> Array[Button]:
-	var out: Array[Button] = []
-	for b in [_sun_button(), _env_button()]:
-		if b != null and not b.disabled:
-			out.append(b)
-	return out
-
-
-func _previews_on() -> bool:
-	var buttons := _preview_buttons()
-	for b in buttons:
-		if not b.button_pressed:
-			return false
-	return not buttons.is_empty()
+func _toggle_env() -> void:
+	var b := _env_button()
+	if b == null:
+		_toast("View Pie: couldn't find the preview environment button.")
+	elif b.disabled:
+		_toast("Preview environment is disabled because the scene has a WorldEnvironment.")
+	else:
+		if _snap_env == null:
+			_snap_env = b.button_pressed
+		_set_toolbar_toggle(b, not b.button_pressed)
 
 
 func _set_toolbar_toggle(b: Button, on: bool) -> void:
