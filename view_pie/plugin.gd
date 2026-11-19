@@ -7,12 +7,14 @@ extends EditorPlugin
 ## Alt+Z reverts everything the pie changed back to how the editor was.
 ##
 ##   N  Overlays               gizmos/grid/origin/info on-off (already-hidden items stay hidden)
-##   W  Wireframe              grey wire on black, no surfaces
+##   W  Wireframe              grey wire on black, no surfaces; selected nodes in orange
 ##   SW Shadeless + Wireframe  Godot's Unshaded mode with a wireframe drawn on top
 ##   NW Shadeless              Godot's Unshaded display mode
 ##   E  Solid                  grey clay look of Godot's Display Lighting on a dark grey background; lit like the current view
 ##   NE Preview Sunlight       the 3D toolbar's sun toggle        } two buttons in one slot:
 ##      Preview Environment    the 3D toolbar's environment toggle } point at the one you want
+##      Outline Selected       1 px orange outline around selected nodes (all modes but Wireframe,
+##                             where the selected wire is already orange)
 ##   SE Display Normal         Godot's own View > Display Normal, on every viewport
 ##   S  Frame Selected         focus + zoom so the selection fills the view
 ##
@@ -35,6 +37,8 @@ const SET_SOLID_COLOR := "view_pie/solid/color"
 const SET_SOLID_BG := "view_pie/solid/background_color"
 const SET_SOLID_AMBIENT := "view_pie/solid/ambient_light"
 const SET_FRAME_MARGIN := "view_pie/frame_selected/margin"
+const SET_SEL_COLOR := "view_pie/selection/color"
+const SET_OUTLINE_WIDTH := "view_pie/selection/outline_width"
 
 ## Editor menu items are found by their shortcut, so this works in any editor language.
 const OVERLAY_SHORTCUTS: PackedStringArray = [
@@ -86,6 +90,53 @@ void fragment() {
 }
 """
 
+## Outline Selected, Godot's own stencil outline technique (BaseMaterial3D's
+## Outline stencil mode), but with the width in screen pixels instead of metres:
+##  1. SEL_MASK_SHADER, an invisible overlay, marks the node's visible pixels in
+##     the stencil buffer;
+##  2. its next pass, OUTLINE_SHADER, draws the mesh pushed out by width_px along
+##     its screen-space normals, only where the stencil isn't marked: a band just
+##     outside the silhouette.
+## Both are transparent and drawn last (render priority), so every selected node
+## is marked before any outline is drawn.
+const STENCIL_REF := 77
+
+const SEL_MASK_SHADER := """
+shader_type spatial;
+render_mode unshaded, blend_mix, depth_draw_never, cull_disabled, shadows_disabled, fog_disabled;
+stencil_mode write, compare_always, %d;
+void fragment() {
+	ALBEDO = vec3(0.0);
+	ALPHA = 0.0;
+}
+""" % STENCIL_REF
+
+const OUTLINE_SHADER := """
+shader_type spatial;
+render_mode unshaded, blend_mix, depth_draw_never, cull_disabled, shadows_disabled, fog_disabled;
+stencil_mode read, compare_not_equal, %d;
+uniform vec4 color : source_color = vec4(1.0, 0.55, 0.1, 1.0);
+uniform float width_px = 1.0;
+uniform float pull = 0.002;
+void vertex() {
+	vec4 v = MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
+	// Pulled slightly toward the camera, so the line isn't lost in a surface
+	// the node touches (e.g. a box standing on a floor).
+	if (PROJECTION_MATRIX[3][3] > 0.5) { v.z *= 1.0 - pull; } else { v.xyz *= 1.0 - pull; }
+	vec4 clip = PROJECTION_MATRIX * v;
+	vec3 n = normalize(MODELVIEW_NORMAL_MATRIX * NORMAL);
+	vec2 dir = (PROJECTION_MATRIX * vec4(n, 0.0)).xy * VIEWPORT_SIZE;  // in pixels
+	if (dot(dir, dir) > 1e-8) {
+		clip.xy += normalize(dir) * width_px * 2.0 / VIEWPORT_SIZE * clip.w;
+	}
+	POSITION = clip;
+}
+void fragment() {
+	ALBEDO = color.rgb;
+	ALPHA = color.a;
+}
+""" % STENCIL_REF
+
 ## Same as the material Godot's "Display Lighting" mode puts on everything.
 const SOLID_SHADER := """
 shader_type spatial;
@@ -116,15 +167,25 @@ var _hidden_items: Array = []  # [[PopupMenu, id]]
 var _shade := Shade.NONE
 var _base_display := {}         # viewport index -> [PopupMenu, id] checked before we changed it
 var _env_backup := {}           # viewport index -> Environment the editor camera had
-var _material_targets: Array = []  # instance ids of GeometryInstance3D we touched
+var _material_targets := {}     # instance id of a GeometryInstance3D we touched -> true
 var _flat_mat: ShaderMaterial
+var _flat_sel_mat: ShaderMaterial  # Wireframe, selected nodes
 var _over_mat: ShaderMaterial
+var _over_sel_mat: ShaderMaterial  # Shadeless + Wireframe overlay -> selection mask -> outline
+var _sel_mask_mat: ShaderMaterial  # selection mask -> outline
+var _outline_mat: ShaderMaterial
 var _solid_mat: ShaderMaterial
 var _black_env: Environment
+
+# Selection highlight
+var _outline_on := false
+var _sel_ids := {}              # instance id -> true: selected nodes and everything under them
+var _sel_refresh_queued := false
 
 # Snapshot for Alt+Z (cleared on revert)
 var _snap_sun: Variant = null   # bool once the sun was toggled
 var _snap_env: Variant = null   # bool once the preview environment was toggled
+var _snap_outline: Variant = null  # bool once Outline Selected was toggled
 var _env_button_ref: Button
 var _snap_camera := {}          # viewport index -> {pivot: Vector3, dist: float}
 var _snap_display := {}         # viewport index -> [PopupMenu, id] checked before Display Normal
@@ -152,6 +213,7 @@ func _enter_tree() -> void:
 	if _env_button_ref:
 		_env_button_ref.pressed.connect(_queue_solid_refresh, CONNECT_DEFERRED)
 	EditorInterface.get_editor_settings().settings_changed.connect(_update_materials_from_settings)
+	EditorInterface.get_selection().selection_changed.connect(_on_selection_changed)
 
 
 func _exit_tree() -> void:
@@ -160,6 +222,11 @@ func _exit_tree() -> void:
 	_close_pie()
 	# Never leave the editor in a modified state when the addon is disabled.
 	_set_shade(Shade.NONE)
+	_outline_on = false
+	_clear_materials()
+	var sel := EditorInterface.get_selection()
+	if sel.selection_changed.is_connected(_on_selection_changed):
+		sel.selection_changed.disconnect(_on_selection_changed)
 	if not _hidden_items.is_empty():
 		_show_overlays()
 	if is_instance_valid(_env_button_ref) and _env_button_ref.pressed.is_connected(_queue_solid_refresh):
@@ -295,6 +362,7 @@ func _pie_items() -> Array:
 		{ slot = 1, id = &"env", label = "Preview Environment", toggle = true,
 			active = env != null and env.button_pressed and not env.disabled,
 			enabled = env != null and not env.disabled },
+		{ slot = 1, id = &"outline", label = "Outline Selected", toggle = true, active = _outline_on },
 		{ slot = 7, id = &"display_normal", label = "Display Normal", toggle = true,
 			active = _is_display_normal() },
 		{ slot = 6, id = &"frame", label = "Frame Selected", toggle = false },
@@ -310,6 +378,7 @@ func _activate(id: StringName) -> void:
 		&"solid": _toggle_shade(Shade.SOLID)
 		&"sun": _toggle_sun()
 		&"env": _toggle_env()
+		&"outline": _toggle_outline()
 		&"display_normal": _display_normal()
 		&"frame": _frame_selected(_pie_viewport)
 
@@ -409,16 +478,14 @@ func _set_shade(mode: Shade) -> void:
 		Shade.FLAT_WIRE:
 			_set_display_all(SC_DISPLAY_NORMAL)
 			_apply_black_env()
-			_apply_materials()
 		Shade.UNLIT_WIRE:
 			_set_display_all(SC_DISPLAY_UNSHADED)
-			_apply_materials()
 		Shade.UNLIT:
 			_set_display_all(SC_DISPLAY_UNSHADED)
 		Shade.SOLID:
 			_set_display_all(SC_DISPLAY_NORMAL)
 			_apply_solid_env()
-			_apply_materials()
+	_apply_materials()  # also the selection outline, which every mode can have
 
 
 func _capture_base_display() -> void:
@@ -518,11 +585,28 @@ func _build_materials() -> void:
 	opaque.code = WIRE_SHADER % ["", ""]
 	_flat_mat = ShaderMaterial.new()
 	_flat_mat.shader = opaque
+	_flat_sel_mat = ShaderMaterial.new()
+	_flat_sel_mat.shader = opaque
+
+	var outline := Shader.new()
+	outline.code = OUTLINE_SHADER
+	_outline_mat = ShaderMaterial.new()
+	_outline_mat.shader = outline
+	_outline_mat.render_priority = Material.RENDER_PRIORITY_MAX
+	var mask := Shader.new()
+	mask.code = SEL_MASK_SHADER
+	_sel_mask_mat = ShaderMaterial.new()
+	_sel_mask_mat.shader = mask
+	_sel_mask_mat.render_priority = Material.RENDER_PRIORITY_MAX - 1
+	_sel_mask_mat.next_pass = _outline_mat
 
 	var blended := Shader.new()
 	blended.code = WIRE_SHADER % [", blend_mix, depth_draw_never", "\n\tALPHA = line_color.a;"]
 	_over_mat = ShaderMaterial.new()
 	_over_mat.shader = blended
+	_over_sel_mat = ShaderMaterial.new()
+	_over_sel_mat.shader = blended
+	_over_sel_mat.next_pass = _sel_mask_mat
 
 	var solid := Shader.new()
 	solid.code = SOLID_SHADER
@@ -543,6 +627,12 @@ func _update_materials_from_settings() -> void:
 		_flat_mat.set_shader_parameter("line_color", es.get_setting(SET_FLAT_LINE))
 	if _over_mat:
 		_over_mat.set_shader_parameter("line_color", es.get_setting(SET_OVER_LINE))
+		_over_sel_mat.set_shader_parameter("line_color", es.get_setting(SET_OVER_LINE))
+	if _flat_sel_mat:
+		var sel: Color = es.get_setting(SET_SEL_COLOR)
+		_flat_sel_mat.set_shader_parameter("line_color", sel)
+		_outline_mat.set_shader_parameter("color", sel)
+		_outline_mat.set_shader_parameter("width_px", float(es.get_setting(SET_OUTLINE_WIDTH)) * EditorInterface.get_editor_scale())
 	if _solid_mat:
 		var c: Color = es.get_setting(SET_SOLID_COLOR)
 		_solid_mat.set_shader_parameter("albedo", Vector3(c.r, c.g, c.b))
@@ -552,7 +642,11 @@ func _update_materials_from_settings() -> void:
 		_apply_solid_env()
 
 
+## Puts the right materials on every mesh of the edited scene for the current
+## mode, selection and Outline Selected, and gives meshes that need nothing
+## back their own materials.
 func _apply_materials() -> void:
+	_sel_ids = _selected_ids()
 	var root := EditorInterface.get_edited_scene_root()
 	if root == null:
 		return
@@ -560,68 +654,138 @@ func _apply_materials() -> void:
 	while not stack.is_empty():
 		var n: Node = stack.pop_back()
 		if n is GeometryInstance3D:
-			_apply_material_to(n)
+			_refresh_instance(n)
 		stack.append_array(n.get_children(true))
 
 
-func _apply_material_to(gi: GeometryInstance3D) -> void:
+func _refresh_instance(gi: GeometryInstance3D) -> void:
 	var rid := gi.get_instance()
 	if not rid.is_valid():
 		return
+	var id := gi.get_instance_id()
+	var sel := _sel_ids.has(id)
+	var outline := sel and _outline_on
+	var override := RID()
+	var overlay := RID()
 	match _shade:
 		Shade.FLAT_WIRE:
-			RenderingServer.instance_geometry_set_material_override(rid, _flat_mat.get_rid())
+			override = (_flat_sel_mat if sel else _flat_mat).get_rid()
+			outline = false  # the selected wire is already orange
 		Shade.SOLID:
-			RenderingServer.instance_geometry_set_material_override(rid, _solid_mat.get_rid())
+			override = _solid_mat.get_rid()
 		Shade.UNLIT_WIRE:
-			RenderingServer.instance_geometry_set_material_overlay(rid, _over_mat.get_rid())
-		_:
-			return
-	_material_targets.append(gi.get_instance_id())
+			overlay = (_over_sel_mat if outline else _over_mat).get_rid()
+			outline = false  # chained after the wire overlay
+	if outline:
+		overlay = _sel_mask_mat.get_rid()
+	if not override.is_valid() and not overlay.is_valid():
+		if _material_targets.has(id):
+			_restore_instance(gi)
+			_material_targets.erase(id)
+		return
+	# Whatever we don't replace stays the node's own.
+	if not override.is_valid() and gi.material_override:
+		override = gi.material_override.get_rid()
+	if not overlay.is_valid() and gi.material_overlay:
+		overlay = gi.material_overlay.get_rid()
+	RenderingServer.instance_geometry_set_material_override(rid, override)
+	RenderingServer.instance_geometry_set_material_overlay(rid, overlay)
+	_material_targets[id] = true
+
+
+func _restore_instance(gi: GeometryInstance3D) -> void:
+	var rid := gi.get_instance()
+	if not rid.is_valid():
+		return
+	RenderingServer.instance_geometry_set_material_override(rid,
+			gi.material_override.get_rid() if gi.material_override else RID())
+	RenderingServer.instance_geometry_set_material_overlay(rid,
+			gi.material_overlay.get_rid() if gi.material_overlay else RID())
 
 
 func _clear_materials() -> void:
 	for id in _material_targets:
 		var gi := instance_from_id(id) as GeometryInstance3D
-		if gi == null:
-			continue
-		var rid := gi.get_instance()
-		if not rid.is_valid():
-			continue
-		# Put back whatever the node itself has.
-		RenderingServer.instance_geometry_set_material_override(rid,
-				gi.material_override.get_rid() if gi.material_override else RID())
-		RenderingServer.instance_geometry_set_material_overlay(rid,
-				gi.material_overlay.get_rid() if gi.material_overlay else RID())
+		if gi:
+			_restore_instance(gi)
 	_material_targets.clear()
 
 
+## True when some mesh may need a material from us.
 func _uses_materials() -> bool:
-	return _shade == Shade.FLAT_WIRE or _shade == Shade.UNLIT_WIRE or _shade == Shade.SOLID
+	return _shade == Shade.FLAT_WIRE or _shade == Shade.UNLIT_WIRE or _shade == Shade.SOLID \
+		or (_outline_on and not _sel_ids.is_empty())
+
+
+## Selected nodes and everything under them (e.g. the meshes of a selected
+## imported scene), as instance ids.
+func _selected_ids() -> Dictionary:
+	var out := {}
+	var stack: Array[Node] = []
+	stack.append_array(EditorInterface.get_selection().get_selected_nodes())
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if out.has(n.get_instance_id()):
+			continue
+		out[n.get_instance_id()] = true
+		stack.append_array(n.get_children(true))
+	return out
+
+
+func _on_selection_changed() -> void:
+	if _shade != Shade.FLAT_WIRE and not _outline_on:
+		return
+	# Coalesce: selecting many nodes emits many changes in one frame.
+	if not _sel_refresh_queued:
+		_sel_refresh_queued = true
+		_refresh_selection.call_deferred()
+
+
+## Only the meshes that were or are selected change.
+func _refresh_selection() -> void:
+	_sel_refresh_queued = false
+	var old := _sel_ids
+	_sel_ids = _selected_ids()
+	var changed := old.duplicate()
+	changed.merge(_sel_ids)
+	var root := EditorInterface.get_edited_scene_root()
+	for id in changed:
+		var gi := instance_from_id(id) as GeometryInstance3D
+		if gi and gi.is_inside_tree() and root and (gi == root or root.is_ancestor_of(gi)):
+			_refresh_instance(gi)
+
+
+func _toggle_outline() -> void:
+	if _snap_outline == null:
+		_snap_outline = _outline_on
+	_outline_on = not _outline_on
+	_apply_materials()
 
 
 func _on_node_added(node: Node) -> void:
 	if _shade == Shade.SOLID and node is WorldEnvironment:
 		_queue_solid_refresh()
-	if _uses_materials() and node is GeometryInstance3D:
+	if node is GeometryInstance3D and (_uses_materials() or _outline_on):
 		_apply_new_node.call_deferred(node)
 
 
 func _apply_new_node(node: Node) -> void:
 	if not is_instance_valid(node) or not node.is_inside_tree():
 		return
-	if not _uses_materials():
-		return
 	var root := EditorInterface.get_edited_scene_root()
 	if root and (node == root or root.is_ancestor_of(node)):
-		_apply_material_to(node)
+		# A node added under a selected one (e.g. a re-imported scene) counts as selected.
+		if _outline_on and not _sel_ids.has(node.get_instance_id()):
+			var p := node.get_parent()
+			if p and _sel_ids.has(p.get_instance_id()):
+				_sel_ids[node.get_instance_id()] = true
+		_refresh_instance(node)
 
 
 func _on_scene_changed(_root: Node) -> void:
 	_queue_solid_refresh()
-	if _uses_materials():
-		_clear_materials()
-		_apply_materials()
+	_clear_materials()
+	_apply_materials()
 
 
 # --- backgrounds ------------------------------------------------------------
@@ -954,6 +1118,10 @@ func _revert_all() -> void:
 		if b and not b.disabled:
 			_set_toolbar_toggle(b, _snap_env)
 	_snap_env = null
+	if _snap_outline != null:
+		_outline_on = _snap_outline
+		_apply_materials()
+	_snap_outline = null
 	for vp in _snap_display:
 		if is_instance_valid(_snap_display[vp][0]):
 			_press(_snap_display[vp])
@@ -1094,6 +1262,8 @@ func _register_settings() -> void:
 	_add_setting(SET_SOLID_BG, Color(0.06, 0.06, 0.06), TYPE_COLOR, PROPERTY_HINT_COLOR_NO_ALPHA)
 	_add_setting(SET_SOLID_AMBIENT, Color(0.45, 0.45, 0.45), TYPE_COLOR, PROPERTY_HINT_COLOR_NO_ALPHA)
 	_add_setting(SET_FRAME_MARGIN, 1.1, TYPE_FLOAT, PROPERTY_HINT_RANGE, "1.0,2.0,0.01")
+	_add_setting(SET_SEL_COLOR, Color(1.0, 0.55, 0.1), TYPE_COLOR)
+	_add_setting(SET_OUTLINE_WIDTH, 1.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "1.0,4.0,0.5,suffix:px")
 
 
 func _add_setting(name: String, default: Variant, type: int, hint := PROPERTY_HINT_NONE, hint_string := "") -> void:
