@@ -6,6 +6,8 @@ const DRAG_THRESHOLD_PX: float = 4.0
 
 var _tri_cache: Dictionary = {}   # Mesh -> TriangleMesh
 var _surf_cache: Dictionary = {}  # Mesh -> Array of surface Dictionaries
+var _shader_cache: Dictionary = {}  # Shader -> bool (see-through)
+var _alpha_regex: RegEx = RegEx.create_from_string("(?<![A-Za-z0-9_])ALPHA\\s*[-+*/]?=(?!=)")
 var _press_pos: Vector2 = Vector2.ZERO
 var _press_valid: bool = false
 var _press_additive: bool = false
@@ -20,6 +22,7 @@ func _enter_tree() -> void:
 func _exit_tree() -> void:
     _tri_cache.clear()
     _surf_cache.clear()
+    _shader_cache.clear()
 
 
 func _on_scene_changed(_scene_root: Node) -> void:
@@ -51,8 +54,21 @@ func _forward_3d_gui_input(camera: Camera3D, event: InputEvent) -> int:
 
     var picked: MeshInstance3D = _pick(camera, mb.position, root)
     if picked != null:
-        _apply_selection.call_deferred(picked, root, _press_additive, _press_selection.duplicate())
+        var target: Node = _scene_node_for(picked, root)
+        if target != null:
+            _apply_selection.call_deferred(target, root, _press_additive, _press_selection.duplicate())
     return AFTER_GUI_INPUT_PASS
+
+
+# Meshes made by @tool scripts (internal children, no owner) aren't in the
+# Scene dock and can't be selected: the nearest ancestor that is part of the
+# scene (the root, or a node with an owner) is selected instead, e.g. the
+# StaticBody3D whose script built the mesh.
+func _scene_node_for(mesh: Node, root: Node) -> Node:
+    var n: Node = mesh
+    while n != null and n != root and n.owner == null:
+        n = n.get_parent()
+    return n
 
 
 func _apply_selection(mesh: Node, root: Node, additive: bool, previous: Array) -> void:
@@ -88,11 +104,29 @@ func _pick(camera: Camera3D, screen_pos: Vector2, root: Node) -> MeshInstance3D:
     var ray_dir: Vector3 = camera.project_ray_normal(screen_pos)
 
     var meshes: Array[MeshInstance3D] = []
-    _find_meshes(root, meshes)
+    _find_meshes(root, meshes, camera.cull_mask)
 
+    # Solid meshes win over see-through ones (light beams, fog volumes, glows),
+    # which are only picked when no solid mesh is under the click.
+    var solid: Array[MeshInstance3D] = []
+    var clear: Array[MeshInstance3D] = []
+    for mi: MeshInstance3D in meshes:
+        if _is_see_through(mi):
+            clear.append(mi)
+        else:
+            solid.append(mi)
+    var skinned: Dictionary = {}  # MeshInstance3D -> Array of PackedVector3Array
+    for group: Array[MeshInstance3D] in [solid, clear]:
+        var hit: MeshInstance3D = _pick_in(group, camera, screen_pos, ray_origin, ray_dir, skinned)
+        if hit != null:
+            return hit
+    return null
+
+
+func _pick_in(meshes: Array[MeshInstance3D], camera: Camera3D, screen_pos: Vector2,
+        ray_origin: Vector3, ray_dir: Vector3, skinned: Dictionary) -> MeshInstance3D:
     var best: MeshInstance3D = null
     var best_dist: float = INF
-    var skinned: Dictionary = {}  # MeshInstance3D -> Array of PackedVector3Array
 
     # Pass 1: exact triangle hits
     for mi: MeshInstance3D in meshes:
@@ -126,6 +160,42 @@ func _pick(camera: Camera3D, screen_pos: Vector2, root: Node) -> MeshInstance3D:
             best_px = px
             best = mi
     return best
+
+
+# True if every surface of the mesh is drawn see-through (alpha blending,
+# additive, a shader that writes ALPHA...). Alpha scissor / hash count as solid.
+func _is_see_through(mi: MeshInstance3D) -> bool:
+    var count: int = mi.mesh.get_surface_count()
+    if count == 0:
+        return false
+    for s: int in range(count):
+        var mat: Material = mi.material_override
+        if mat == null:
+            mat = mi.get_surface_override_material(s)
+        if mat == null:
+            mat = mi.mesh.surface_get_material(s)
+        if not _material_see_through(mat):
+            return false
+    return true
+
+
+func _material_see_through(mat: Material) -> bool:
+    var bm: BaseMaterial3D = mat as BaseMaterial3D
+    if bm != null:
+        return bm.blend_mode != BaseMaterial3D.BLEND_MODE_MIX \
+            or bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA \
+            or bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_DEPTH_PRE_PASS
+    var sm: ShaderMaterial = mat as ShaderMaterial
+    if sm == null or sm.shader == null:
+        return false
+    if not _shader_cache.has(sm.shader):
+        var code: String = sm.shader.code
+        var see: bool = _alpha_regex.search(code) != null
+        for mode: String in ["blend_add", "blend_sub", "blend_mul", "blend_premul_alpha"]:
+            if code.contains(mode):
+                see = true
+        _shader_cache[sm.shader] = see
+    return _shader_cache[sm.shader]
 
 
 func _pixel_scale(camera: Camera3D) -> float:
@@ -309,9 +379,14 @@ func _get_tri_mesh(m: Mesh) -> TriangleMesh:
     return _tri_cache[m] as TriangleMesh
 
 
-func _find_meshes(n: Node, out: Array[MeshInstance3D]) -> void:
+# Includes internal children, where @tool scripts usually put generated meshes.
+# Skips meshes the editor camera doesn't draw: hidden, on layers it doesn't
+# see, or shadow-only helpers.
+func _find_meshes(n: Node, out: Array[MeshInstance3D], cull_mask: int) -> void:
     var mi: MeshInstance3D = n as MeshInstance3D
-    if mi != null and mi.is_visible_in_tree():
+    if mi != null and mi.mesh != null and mi.is_visible_in_tree() \
+            and (mi.layers & cull_mask) != 0 \
+            and mi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
         out.append(mi)
-    for c: Node in n.get_children():
-        _find_meshes(c, out)
+    for c: Node in n.get_children(true):
+        _find_meshes(c, out, cull_mask)
