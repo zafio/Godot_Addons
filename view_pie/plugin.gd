@@ -15,6 +15,8 @@ extends EditorPlugin
 ##      Preview Environment    the 3D toolbar's environment toggle } point at the one you want
 ##      Outline Selected       1 px orange outline around selected nodes (all modes but Wireframe,
 ##                             where the selected wire is already orange)
+##      Hide Selection Box     no orange selection box on nodes that can have the outline
+##                             (meshes); lights, cameras, empties... keep theirs
 ##   SE Display Normal         Godot's own View > Display Normal, on every viewport
 ##   S  Frame Selected         focus + zoom so the selection fills the view
 ##
@@ -39,6 +41,13 @@ const SET_SOLID_AMBIENT := "view_pie/solid/ambient_light"
 const SET_FRAME_MARGIN := "view_pie/frame_selected/margin"
 const SET_SEL_COLOR := "view_pie/selection/color"
 const SET_OUTLINE_WIDTH := "view_pie/selection/outline_width"
+## Godot's selection box colours. Hide Selection Box makes them transparent
+## while it's on (the only control Godot gives scripts over those boxes) and
+## keeps the real colours in SET_BOX_BACKUP, so they come back even after a crash.
+const SET_BOX := "editors/3d/selection_box_color"
+const SET_ACTIVE_BOX := "editors/3d/active_selection_box_color"
+const SET_BOX_BACKUP := "view_pie/selection/hidden_box_colors_backup"
+const GIZMO_EDIT_LAYER := 26  # Node3DEditorViewport::GIZMO_EDIT_LAYER, where Godot draws its boxes
 
 ## Editor menu items are found by their shortcut, so this works in any editor language.
 const OVERLAY_SHORTCUTS: PackedStringArray = [
@@ -182,10 +191,18 @@ var _outline_on := false
 var _sel_ids := {}              # instance id -> true: selected nodes and everything under them
 var _sel_refresh_queued := false
 
+# Hide Selection Box
+var _hide_box := false
+var _box_colors: Array = []     # [selection, active] real colours while hidden
+var _box_meshes := {}           # "sel", "sel_x", "act", "act_x" -> ArrayMesh (unit cube edges)
+var _boxes := {}                # instance id of a selected node that can't have the outline -> {active, rids}
+var _box_refresh_queued := false
+
 # Snapshot for Alt+Z (cleared on revert)
 var _snap_sun: Variant = null   # bool once the sun was toggled
 var _snap_env: Variant = null   # bool once the preview environment was toggled
 var _snap_outline: Variant = null  # bool once Outline Selected was toggled
+var _snap_hide_box: Variant = null  # bool once Hide Selection Box was toggled
 var _env_button_ref: Button
 var _snap_camera := {}          # viewport index -> {pivot: Vector3, dist: float}
 var _snap_display := {}         # viewport index -> [PopupMenu, id] checked before Display Normal
@@ -200,6 +217,7 @@ func _enter_tree() -> void:
 		return
 	_register_shortcuts()
 	_register_settings()
+	_recover_box_colors()
 	_build_materials()
 
 	_pie = PieMenu.new()
@@ -224,6 +242,7 @@ func _exit_tree() -> void:
 	_set_shade(Shade.NONE)
 	_outline_on = false
 	_clear_materials()
+	_set_hide_box(false)
 	var sel := EditorInterface.get_selection()
 	if sel.selection_changed.is_connected(_on_selection_changed):
 		sel.selection_changed.disconnect(_on_selection_changed)
@@ -363,6 +382,7 @@ func _pie_items() -> Array:
 			active = env != null and env.button_pressed and not env.disabled,
 			enabled = env != null and not env.disabled },
 		{ slot = 1, id = &"outline", label = "Outline Selected", toggle = true, active = _outline_on },
+		{ slot = 1, id = &"hide_box", label = "Hide Selection Box", toggle = true, active = _hide_box },
 		{ slot = 7, id = &"display_normal", label = "Display Normal", toggle = true,
 			active = _is_display_normal() },
 		{ slot = 6, id = &"frame", label = "Frame Selected", toggle = false },
@@ -379,6 +399,7 @@ func _activate(id: StringName) -> void:
 		&"sun": _toggle_sun()
 		&"env": _toggle_env()
 		&"outline": _toggle_outline()
+		&"hide_box": _toggle_hide_box()
 		&"display_normal": _display_normal()
 		&"frame": _frame_selected(_pie_viewport)
 
@@ -640,6 +661,8 @@ func _update_materials_from_settings() -> void:
 		_black_env.background_color = es.get_setting(SET_FLAT_BG)
 	if _shade == Shade.SOLID:
 		_apply_solid_env()
+	if _hide_box:
+		_follow_box_color_edits()
 
 
 ## Puts the right materials on every mesh of the edited scene for the current
@@ -733,6 +756,9 @@ func _selected_ids() -> Dictionary:
 
 
 func _on_selection_changed() -> void:
+	if _hide_box and not _box_refresh_queued:
+		_box_refresh_queued = true
+		_refresh_boxes.call_deferred()
 	if _shade != Shade.FLAT_WIRE and not _outline_on:
 		return
 	# Coalesce: selecting many nodes emits many changes in one frame.
@@ -786,6 +812,220 @@ func _on_scene_changed(_root: Node) -> void:
 	_queue_solid_refresh()
 	_clear_materials()
 	_apply_materials()
+	if _hide_box:
+		_free_boxes()
+		_refresh_boxes()
+
+
+# --- Hide Selection Box -------------------------------------------------------
+# Godot draws every selection box with one shared material whose colour is the
+# editor setting, so its boxes can only be hidden all together. While this is
+# on they're made transparent, and View Pie draws its own copy of Godot's box
+# (same size, colours, x-ray and active-node colour) for the selected nodes that
+# can't have the outline: lights, cameras, empties...
+
+func _toggle_hide_box() -> void:
+	if _snap_hide_box == null:
+		_snap_hide_box = _hide_box
+	_set_hide_box(not _hide_box)
+
+
+func _set_hide_box(on: bool) -> void:
+	if on == _hide_box:
+		return
+	var es := EditorInterface.get_editor_settings()
+	_hide_box = on
+	if on:
+		_box_colors = [es.get_setting(SET_BOX), es.get_setting(SET_ACTIVE_BOX)]
+		es.set_setting(SET_BOX_BACKUP, _box_colors.duplicate())
+		_build_box_meshes()
+		_apply_hidden_box_colors()
+		_refresh_boxes()
+	else:
+		_free_boxes()
+		if _box_colors.size() == 2:
+			es.set_setting(SET_BOX, _box_colors[0])
+			es.set_setting(SET_ACTIVE_BOX, _box_colors[1])
+		if es.has_setting(SET_BOX_BACKUP):
+			es.erase(SET_BOX_BACKUP)
+		_box_colors = []
+
+
+func _apply_hidden_box_colors() -> void:
+	if not _hide_box or _box_colors.size() != 2:
+		return
+	var es := EditorInterface.get_editor_settings()
+	for i in 2:
+		var c: Color = _box_colors[i]
+		es.set_setting([SET_BOX, SET_ACTIVE_BOX][i], Color(c.r, c.g, c.b, 0.0))
+
+
+## A colour picked in Editor Settings while the boxes are hidden becomes the
+## new real colour (used by our boxes now, and restored when turned off).
+func _follow_box_color_edits() -> void:
+	var es := EditorInterface.get_editor_settings()
+	var changed := false
+	for i in 2:
+		var cur: Color = es.get_setting([SET_BOX, SET_ACTIVE_BOX][i])
+		if cur.a > 0.0:
+			_box_colors[i] = cur
+			changed = true
+	if changed:
+		es.set_setting(SET_BOX_BACKUP, _box_colors.duplicate())
+		_update_box_materials()
+		_apply_hidden_box_colors.call_deferred()
+
+
+## After a crash with the boxes hidden, put Godot's colours back.
+func _recover_box_colors() -> void:
+	var es := EditorInterface.get_editor_settings()
+	if not es.has_setting(SET_BOX_BACKUP):
+		return
+	var saved: Variant = es.get_setting(SET_BOX_BACKUP)
+	if saved is Array and saved.size() == 2:
+		es.set_setting(SET_BOX, saved[0])
+		es.set_setting(SET_ACTIVE_BOX, saved[1])
+	es.erase(SET_BOX_BACKUP)
+
+
+func _build_box_meshes() -> void:
+	if not _box_meshes.is_empty():
+		_update_box_materials()
+		return
+	var lines := PackedVector3Array()
+	var unit := AABB(Vector3.ZERO, Vector3.ONE)
+	for i in 12:
+		var e: Array = _aabb_edge(unit, i)
+		lines.append(e[0])
+		lines.append(e[1])
+	for key in ["sel", "sel_x", "act", "act_x"]:
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = lines
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.disable_fog = true
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.no_depth_test = key.ends_with("_x")
+		mesh.surface_set_material(0, mat)
+		_box_meshes[key] = mesh
+	_update_box_materials()
+
+
+## The 12 edges of an AABB, like AABB::get_edge.
+static func _aabb_edge(b: AABB, i: int) -> Array:
+	var p := b.position
+	var s := b.size
+	var c := [p, p + Vector3(s.x, 0, 0), p + Vector3(s.x, 0, s.z), p + Vector3(0, 0, s.z),
+		p + Vector3(0, s.y, 0), p + Vector3(s.x, s.y, 0), p + s, p + Vector3(0, s.y, s.z)]
+	var edges := [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]]
+	return [c[edges[i][0]], c[edges[i][1]]]
+
+
+func _update_box_materials() -> void:
+	if _box_meshes.is_empty() or _box_colors.size() != 2:
+		return
+	var xray := Color(1, 1, 1, 0.15)  # Godot's x-ray copy: same colour, faint, drawn through everything
+	(_box_meshes["sel"].surface_get_material(0) as StandardMaterial3D).albedo_color = _box_colors[0]
+	(_box_meshes["sel_x"].surface_get_material(0) as StandardMaterial3D).albedo_color = _box_colors[0] * xray
+	(_box_meshes["act"].surface_get_material(0) as StandardMaterial3D).albedo_color = _box_colors[1]
+	(_box_meshes["act_x"].surface_get_material(0) as StandardMaterial3D).albedo_color = _box_colors[1] * xray
+
+
+## True if the node has a visible mesh (GeometryInstance3D) itself or below it,
+## i.e. Outline Selected can draw around it.
+func _can_outline(node: Node) -> bool:
+	var stack: Array[Node] = [node]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n is GeometryInstance3D and n.is_visible_in_tree():
+			return true
+		stack.append_array(n.get_children(true))
+	return false
+
+
+func _refresh_boxes() -> void:
+	_box_refresh_queued = false
+	var want := {}  # instance id -> active
+	if _hide_box:
+		var top := EditorInterface.get_selection().get_top_selected_nodes()
+		var active: Node = top.back() if not top.is_empty() else null
+		for n in EditorInterface.get_selection().get_selected_nodes():
+			if n is Node3D and n.is_inside_tree() and not _can_outline(n):
+				want[n.get_instance_id()] = n == active
+	for id in _boxes.keys():
+		if not want.has(id) or _boxes[id].active != want[id]:
+			for rid in _boxes[id].rids:
+				RenderingServer.free_rid(rid)
+			_boxes.erase(id)
+	var vp := EditorInterface.get_editor_viewport_3d(0)
+	var world := vp.find_world_3d() if vp else null
+	if world == null:
+		return
+	for id in want:
+		if _boxes.has(id):
+			continue
+		var pre := "act" if want[id] else "sel"
+		var rids: Array[RID] = []
+		# Like Godot: a box and a slightly bigger copy, each also drawn x-ray.
+		for key in [pre, pre, pre + "_x", pre + "_x"]:
+			var rid := RenderingServer.instance_create2(_box_meshes[key].get_rid(), world.scenario)
+			RenderingServer.instance_set_layer_mask(rid, 1 << GIZMO_EDIT_LAYER)
+			RenderingServer.instance_geometry_set_flag(rid, RenderingServer.INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING, true)
+			RenderingServer.instance_geometry_set_flag(rid, RenderingServer.INSTANCE_FLAG_USE_BAKED_LIGHT, false)
+			RenderingServer.instance_geometry_set_cast_shadows_setting(rid, RenderingServer.SHADOW_CASTING_SETTING_OFF)
+			rids.append(rid)
+		_boxes[id] = { active = want[id], rids = rids }
+	_update_box_transforms()
+
+
+func _free_boxes() -> void:
+	for id in _boxes:
+		for rid in _boxes[id].rids:
+			RenderingServer.free_rid(rid)
+	_boxes.clear()
+
+
+func _process(_delta: float) -> void:
+	if not _boxes.is_empty():
+		_update_box_transforms()
+
+
+## Same placement as Node3DEditorViewport: the node's bounds in its own space,
+## grown by 0.005 (and 0.01 for the second copy).
+func _update_box_transforms() -> void:
+	for id in _boxes.keys():
+		var n := instance_from_id(id) as Node3D
+		if n == null or not n.is_inside_tree():
+			for rid in _boxes[id].rids:
+				RenderingServer.free_rid(rid)
+			_boxes.erase(id)
+			continue
+		var gt := n.global_transform
+		var aabb := _spatial_bounds(n, gt, true)
+		var rids: Array = _boxes[id].rids
+		for i in 4:
+			var grow := 0.005 if i % 2 == 0 else 0.01
+			var off := Vector3(grow, grow, grow)
+			var t := gt.translated_local(aabb.position - off / 2.0)
+			t.basis = t.basis * Basis.from_scale(aabb.size + off)
+			RenderingServer.instance_set_transform(rids[i], t)
+
+
+## Node3DEditorViewport::_calculate_spatial_bounds: the node's own visual
+## bounds merged with all its children's, in the top node's space.
+static func _spatial_bounds(node: Node3D, orientation: Transform3D, top: bool) -> AABB:
+	var to_top := Transform3D() if top else orientation.affine_inverse() * node.global_transform
+	var bounds := AABB()
+	if node is VisualInstance3D:
+		bounds = (node as VisualInstance3D).get_aabb()
+	bounds = to_top * bounds
+	for c in node.get_children(true):
+		if c is Node3D:
+			bounds = bounds.merge(_spatial_bounds(c, orientation, false))
+	return bounds
 
 
 # --- backgrounds ------------------------------------------------------------
@@ -1122,6 +1362,9 @@ func _revert_all() -> void:
 		_outline_on = _snap_outline
 		_apply_materials()
 	_snap_outline = null
+	if _snap_hide_box != null:
+		_set_hide_box(_snap_hide_box)
+	_snap_hide_box = null
 	for vp in _snap_display:
 		if is_instance_valid(_snap_display[vp][0]):
 			_press(_snap_display[vp])
