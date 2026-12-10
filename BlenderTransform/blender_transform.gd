@@ -826,7 +826,10 @@ func _is_local_space_enabled() -> bool:
 	if not is_instance_valid(local_space_button):
 		local_space_button = null
 		if Time.get_ticks_msec() >= local_space_next_search_ms:
-			local_space_button = _find_local_space_button(EditorInterface.get_editor_main_screen())
+			# From the 3D editor itself: since Godot 4.8 get_editor_main_screen() no longer contains it.
+			var editors := EditorInterface.get_base_control().find_children("*", "Node3DEditor", true, false)
+			if not editors.is_empty():
+				local_space_button = _find_local_space_button(editors[0])
 			if local_space_button == null:
 				local_space_next_search_ms = Time.get_ticks_msec() + 2000
 				if not local_space_warned:

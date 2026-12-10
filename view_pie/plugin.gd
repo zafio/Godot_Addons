@@ -1378,11 +1378,15 @@ func _revert_all() -> void:
 # ==========================================================================
 # Editor lookup helpers
 
+# Searched from the base control, not get_editor_main_screen(): since Godot 4.8 the
+# main screens are docks and that container no longer holds the 3D editor.
+var _node3d_editor_cache: Node = null
+
 func _node3d_editor() -> Node:
-	for child in EditorInterface.get_editor_main_screen().get_children():
-		if child.get_class() == "Node3DEditor":
-			return child
-	return null
+	if not is_instance_valid(_node3d_editor_cache):
+		var found := EditorInterface.get_base_control().find_children("*", "Node3DEditor", true, false)
+		_node3d_editor_cache = found[0] if not found.is_empty() else null
+	return _node3d_editor_cache
 
 
 func _is_3d_editor_visible() -> bool:
