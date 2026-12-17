@@ -344,7 +344,7 @@ func _get_surfaces(m: Mesh) -> Array:
         var indices: PackedInt32Array = PackedInt32Array()
         var bpv: int = 0
 
-        if m.surface_get_primitive_type(s) == Mesh.PRIMITIVE_TRIANGLES:
+        if _primitive_type(m, s) == Mesh.PRIMITIVE_TRIANGLES:
             var arrays: Array = m.surface_get_arrays(s)
             var verts_v: Variant = arrays[Mesh.ARRAY_VERTEX]
             if verts_v != null:
@@ -367,13 +367,27 @@ func _get_surfaces(m: Mesh) -> Array:
         surf["indices"] = indices
         surf["bpv"] = bpv
         list.append(surf)
-    _surf_cache[m] = list
+    if m is ArrayMesh:  # built-in meshes change when resized, and are cheap to read
+        _surf_cache[m] = list
     return list
+
+
+# surface_get_primitive_type() only exists on ArrayMesh, not on BoxMesh & co.
+func _primitive_type(m: Mesh, surface: int) -> int:
+    if m is ArrayMesh:
+        return (m as ArrayMesh).surface_get_primitive_type(surface)
+    if m is PointMesh:
+        return Mesh.PRIMITIVE_POINTS
+    if m is PrimitiveMesh:
+        return Mesh.PRIMITIVE_TRIANGLES
+    return RenderingServer.mesh_get_surface(m.get_rid(), surface).get("primitive", -1)
 
 
 func _get_tri_mesh(m: Mesh) -> TriangleMesh:
     if m == null:
         return null
+    if not m is ArrayMesh:
+        return m.generate_triangle_mesh()  # Godot keeps this one up to date itself
     if not _tri_cache.has(m):
         _tri_cache[m] = m.generate_triangle_mesh()
     return _tri_cache[m] as TriangleMesh
