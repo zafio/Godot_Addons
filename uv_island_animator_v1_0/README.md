@@ -61,6 +61,7 @@ Pivot defaults to the island (or region) center; `UV_CENTER` reproduces v0.5.
 
 * Triplanar materials ignore mesh UVs, so nothing visible happens there (the validator warns).
 * Mesh LODs are dropped on bake (they would be invalid after vertex splitting). Re-import/regenerate if you need them.
+* Standard / ORM materials: rim, clearcoat, anisotropy, height map, subsurface, backlight, refraction, detail, billboard, grow, proximity / distance fade, stencil and alpha antialiasing are not carried over (you get a warning). Use Godot's *Convert to ShaderMaterial* on the original first to keep them.
 * Text `ShaderMaterial` with `shader_type spatial` only. `VisualShader` is converted to a text copy.
 * If a shader's `vertex()` already writes `UV` conditionally, the island transform is applied before it.
 * Atlas regions assume 0..1 UVs.

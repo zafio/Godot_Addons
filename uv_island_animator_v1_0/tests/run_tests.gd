@@ -13,16 +13,24 @@ var _pass := 0
 var _fail := 0
 
 func _init() -> void:
-    test_math()
-    test_atlas_preset()
-    test_detector_basic()
-    test_detector_hard_normals()
-    test_detector_performance()
-    test_baker_basic()
-    test_baker_split_shared_vertex()
-    test_baker_preserves_blend_shapes()
-    test_shader_patcher()
-    test_key_builder()
+    for test: Callable in [
+        test_math,
+        test_atlas_preset,
+        test_detector_basic,
+        test_detector_hard_normals,
+        test_detector_performance,
+        test_baker_basic,
+        test_baker_split_shared_vertex,
+        test_baker_preserves_blend_shapes,
+        test_shader_patcher,
+        test_key_builder,
+        test_primitive_mesh,
+        test_base_material,
+    ]:
+        # Each test returns true at its end. A script error aborts the function,
+        # which then returns false: without this, a test that crashed counted as passed.
+        if not test.call():
+            check(false, "%s did not finish (script error above)" % test.get_method())
     print("\n%d passed, %d failed" % [_pass, _fail])
     quit(1 if _fail > 0 else 0)
 
@@ -68,7 +76,7 @@ func _two_quad_mesh() -> ArrayMesh:
 
 # ------------------------------------------------------------------ tests
 
-func test_math() -> void:
+func test_math() -> bool:
     var isl := Rect2(0.25, 0.5, 0.25, 0.125)
     var xf := UVIslandMath.compose(isl, Vector2.ZERO, Vector2.ONE, 0.0, false, false, Rect2())
     var p := UVIslandMath.pack(xf)
@@ -88,8 +96,9 @@ func test_math() -> void:
     xf = UVIslandMath.compose(isl, Vector2(0.1, 0.2), Vector2.ONE, 0.0, false, false, Rect2())
     var pk := UVIslandMath.pack(xf)
     check(near(UVIslandMath.apply_packed(pk[0], pk[1], Vector2(0.3, 0.6)), Vector2(0.4, 0.8)), "packed offset round trip")
+    return true
 
-func test_atlas_preset() -> void:
+func test_atlas_preset() -> bool:
     var a := UVAtlasPreset.new()
     a.generate_grid(2, 2)
     check(a.regions.size() == 4, "grid makes 4 regions")
@@ -109,16 +118,18 @@ func test_atlas_preset() -> void:
     check(a.has_region("eyes_open"), "snapshot/restore")
     a.add_region("bad", Rect2(0.9, 0.9, 0.5, 0.5))
     check(a.validate().size() >= 1, "validate flags out-of-range region")
+    return true
 
-func test_detector_basic() -> void:
+func test_detector_basic() -> bool:
     var res := UVIslandDetector.detect_with_report(_two_quad_mesh(), 0)
     var islands: Array[UVIsland] = res["islands"]
     check(islands.size() == 2, "two separate quads -> 2 islands (got %d)" % islands.size())
     if islands.size() == 2:
         check(islands[0].triangle_count == 2 and islands[1].triangle_count == 2, "2 triangles each")
         check(near(islands[1].uv_min, Vector2(0.5, 0.5)), "island 1 uv_min")
+    return true
 
-func test_detector_hard_normals() -> void:
+func test_detector_hard_normals() -> bool:
     # One quad whose two triangles use SEPARATE vertices (hard edge) but the same
     # positions/UVs along the shared edge. Must remain one island.
     var v := PackedVector3Array(); var u := PackedVector2Array(); var n := PackedVector3Array(); var i := PackedInt32Array()
@@ -129,8 +140,9 @@ func test_detector_hard_normals() -> void:
     i.append_array([0, 1, 2, 3, 4, 5])
     var islands := UVIslandDetector.detect(_mesh_from(v, u, n, i), 0)
     check(islands.size() == 1, "split-normal vertices stay one island (got %d)" % islands.size())
+    return true
 
-func test_detector_performance() -> void:
+func test_detector_performance() -> bool:
     var v := PackedVector3Array(); var u := PackedVector2Array(); var n := PackedVector3Array(); var i := PackedInt32Array()
     var side := 120
     for y in side:
@@ -143,22 +155,24 @@ func test_detector_performance() -> void:
     print("perf: %d islands / %d tris in %d ms" % [islands.size(), side * side * 2, ms])
     check(islands.size() == side * side, "every separate quad is an island")
     check(ms < 8000, "detector stays fast on ~29k triangles (%d ms)" % ms)
+    return true
 
-func test_baker_basic() -> void:
+func test_baker_basic() -> bool:
     var mesh := _two_quad_mesh()
     var islands := UVIslandDetector.detect(mesh, 0)
     var res := UVIslandMeshBaker.bake(mesh, islands, 0)
     check(res["mesh"] != null, "bake succeeds: %s" % str(res["errors"]))
     if res["mesh"] == null:
-        return
+        return true
     var baked: ArrayMesh = res["mesh"]
     check(UVIslandMeshBaker.is_baked(baked), "baked mesh is tagged")
     var arrays := baked.surface_get_arrays(0)
     var custom: PackedFloat32Array = arrays[Mesh.ARRAY_CUSTOM0]
     check(custom.size() == 8, "one custom value per vertex")
     check(custom[0] == 0.0 and custom[4] == 1.0, "ids stored as plain integers")
+    return true
 
-func test_baker_split_shared_vertex() -> void:
+func test_baker_split_shared_vertex() -> bool:
     # Two triangles touching only at ONE shared vertex (index 2), far apart in UV.
     var v := PackedVector3Array([Vector3(0,0,0), Vector3(1,0,0), Vector3(0.5,1,0), Vector3(1,2,0), Vector3(0,2,0)])
     var u := PackedVector2Array([Vector2(0,0), Vector2(0.2,0), Vector2(0.1,0.2), Vector2(0.9,0.9), Vector2(0.7,0.9)])
@@ -175,8 +189,9 @@ func test_baker_split_shared_vertex() -> void:
         check((arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() == 6, "vertex count grew by 1")
         check((arrays[Mesh.ARRAY_NORMAL] as PackedVector3Array).size() == 6, "normals duplicated too")
         check((arrays[Mesh.ARRAY_TEX_UV] as PackedVector2Array).size() == 6, "uvs duplicated too")
+    return true
 
-func test_baker_preserves_blend_shapes() -> void:
+func test_baker_preserves_blend_shapes() -> bool:
     var v := PackedVector3Array(); var u := PackedVector2Array(); var n := PackedVector3Array(); var i := PackedInt32Array()
     _add_quad(v, u, n, i, Vector3.ZERO, Vector2.ZERO, Vector2(0.5, 0.5))
     var arrays := []
@@ -202,8 +217,9 @@ func test_baker_preserves_blend_shapes() -> void:
         var baked: ArrayMesh = res["mesh"]
         check(baked.get_blend_shape_count() == 1 and baked.get_blend_shape_name(0) == "push", "blend shape kept")
         check(baked.surface_get_name(0) == "skin", "surface name kept")
+    return true
 
-func test_shader_patcher() -> void:
+func test_shader_patcher() -> bool:
     var code := "shader_type spatial;\n// void vertex() { fake }\nuniform vec4 c;\nvoid vertex() {\n    VERTEX.x += 1.0;\n}\nvoid fragment() { ALBEDO = c.rgb; }\n"
     var r := UVIslandMaterialBuilder.patch_shader_code(code, 0)
     check(String(r["error"]).is_empty(), "patch ok")
@@ -222,8 +238,9 @@ func test_shader_patcher() -> void:
 
     var canvas := UVIslandMaterialBuilder.patch_shader_code("shader_type canvas_item;\nvoid fragment() {}\n", 0)
     check(not String(canvas["error"]).is_empty(), "non-spatial shaders are refused")
+    return true
 
-func test_key_builder() -> void:
+func test_key_builder() -> bool:
     var root := Node3D.new()
     var player := AnimationPlayer.new()
     player.name = "Player"
@@ -254,3 +271,35 @@ func test_key_builder() -> void:
     UVIslandKeyBuilder.revert_plan(anim, plan2)
     check(anim.get_track_count() == 1 and anim.track_get_key_value(0, 0) == Vector2(9, 9), "revert restores overwritten key")
     root.queue_free()
+    return true
+
+## BoxMesh & co. have no surface_get_format() / surface_get_primitive_type().
+func test_primitive_mesh() -> bool:
+    var box := BoxMesh.new()
+    var islands := UVIslandDetector.detect(box, 0)
+    check(islands.size() > 0, "islands found on a BoxMesh")
+    var res := UVIslandMeshBaker.bake(box, islands, 0)
+    check(res["mesh"] != null, "BoxMesh bakes: %s" % str(res["errors"]))
+    check(UVIslandDetector.detect(PointMesh.new(), 0).is_empty(), "PointMesh is skipped")
+    return true
+
+func test_base_material() -> bool:
+    var bm := StandardMaterial3D.new()
+    var tex := PlaceholderTexture2D.new()
+    bm.albedo_texture = tex
+    bm.normal_enabled = true
+    bm.normal_texture = tex
+    bm.emission_enabled = true
+    bm.uv1_scale = Vector3(2, 3, 1)
+    var r := UVIslandMaterialBuilder.build_patched(bm, 0)
+    check(r["material"] != null and r["warnings"].is_empty(), "StandardMaterial3D converts with no warnings: %s" % str(r["warnings"]))
+    var sm: ShaderMaterial = r["material"]
+    check(sm.get_shader_parameter("texture_normal") == tex, "normal map kept")
+    check(sm.get_shader_parameter("uv1_scale") == Vector3(2, 3, 1), "uv1_scale kept")
+    check(sm.shader.get_shader_uniform_list().size() > 10, "generated shader compiles")
+    check(not sm.shader.code.contains("ALPHA"), "opaque material stays opaque")
+    bm.clearcoat_enabled = true
+    check(UVIslandMaterialBuilder.build_patched(bm, 0)["warnings"].size() == 1, "unsupported feature is reported")
+    var orm := UVIslandMaterialBuilder.build_patched(ORMMaterial3D.new(), 0)
+    check((orm["material"] as ShaderMaterial).shader.get_shader_uniform_list().size() > 5, "ORMMaterial3D converts")
+    return true

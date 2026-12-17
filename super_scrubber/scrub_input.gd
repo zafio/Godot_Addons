@@ -1297,7 +1297,10 @@ func _watch_rows() -> void:
 	var player := _find_player()
 	if player == null:
 		return
-	var anim := player.get_animation(player.assigned_animation)
+	# No animation chosen yet: get_animation("") would log an error every time.
+	var anim: Animation = null
+	if player.has_animation(player.assigned_animation):
+		anim = player.get_animation(player.assigned_animation)
 	if anim != _sel_anim:
 		_selection.clear()
 		_sel_anim = anim

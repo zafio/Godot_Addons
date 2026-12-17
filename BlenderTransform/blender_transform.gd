@@ -123,6 +123,8 @@ var reset_kind := ResetKind.NONE
 var reset_nodes: Array[Node3D] = []
 var reset_originals: Dictionary = {}      # Node3D -> Vector3 (value of the property before the reset)
 var reset_axes: Array[int] = []           # toggled axes (0/1/2); empty = reset all three
+var event_window: Viewport = null         # window the event being handled came from
+var input_relay: InputRelay = null
 var overlays: Array[Control] = []          # viewport overlay controls, captured in the draw callback
 
 
@@ -130,7 +132,31 @@ func _handles(object: Object) -> bool:
 	return object is Node3D
 
 
+# Since Godot 4.8 the 3D editor can float in its own window, whose input never
+# reaches the plugin (it lives in the main window). This node sits inside the 3D
+# editor, so it moves along with it, and passes on the input of other windows.
+class InputRelay extends Node:
+	var plugin: EditorPlugin
+
+	func _elsewhere() -> bool:
+		return is_instance_valid(plugin) and plugin.is_inside_tree() and get_viewport() != plugin.get_viewport()
+
+	func _input(event: InputEvent) -> void:
+		if _elsewhere():
+			plugin.handle_input(event, get_viewport())
+
+
+func _enter_tree() -> void:
+	var editors := EditorInterface.get_base_control().find_children("*", "Node3DEditor", true, false)
+	if not editors.is_empty():
+		input_relay = InputRelay.new()
+		input_relay.plugin = self
+		editors[0].add_child(input_relay)
+
+
 func _exit_tree() -> void:
+	if is_instance_valid(input_relay):
+		input_relay.queue_free()
 	if current_op != TransformType.NONE:
 		_cancel_transform()
 	if reset_kind != ResetKind.NONE:
@@ -151,6 +177,17 @@ func _exit_tree() -> void:
 # -----------------------------------------------------------------
 
 func _input(event: InputEvent) -> void:
+	handle_input(event, get_viewport())
+
+
+# window: the one the event came from (the main window, or a floating 3D editor's).
+func handle_input(event: InputEvent, window: Viewport) -> void:
+	# During a transform only the mouse in the 3D viewport's own window counts.
+	if current_op != TransformType.NONE and event is InputEventMouse and is_instance_valid(active_viewport) \
+			and active_viewport.get_parent() != null and active_viewport.get_parent().get_viewport() != window:
+		return
+	event_window = window
+
 	# The reset modal gets first look at every event; it returns true when it consumed it.
 	# Otherwise the event carries on (so e.g. G right after Alt+G starts a move).
 	if reset_kind != ResetKind.NONE and _input_reset_modal(event):
@@ -170,7 +207,7 @@ func _input_idle(event: InputEvent) -> void:
 	# Don't start while flying with RMB or typing in a text field
 	if Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
 		return
-	var focus := get_viewport().gui_get_focus_owner()
+	var focus := event_window.gui_get_focus_owner()
 	if focus is LineEdit or focus is TextEdit:
 		return
 
@@ -183,7 +220,7 @@ func _input_idle(event: InputEvent) -> void:
 	if current_op == TransformType.NONE:
 		active_viewport = null   # nothing started (Alt+G reset, no selection...)
 	if handled:
-		get_viewport().set_input_as_handled()
+		event_window.set_input_as_handled()
 
 
 func _input_active(event: InputEvent) -> void:
@@ -195,7 +232,7 @@ func _input_active(event: InputEvent) -> void:
 	# Mouse motion
 	var motion := event as InputEventMouseMotion
 	if motion != null:
-		get_viewport().set_input_as_handled()
+		event_window.set_input_as_handled()
 
 		if warp_pending and Time.get_ticks_msec() > warp_deadline_ms:
 			warp_pending = false   # the warp produced no event (platform dependent)
@@ -222,22 +259,22 @@ func _input_active(event: InputEvent) -> void:
 	if button != null:
 		if button.pressed and button.button_index == MOUSE_BUTTON_LEFT:
 			_confirm_transform()
-			get_viewport().set_input_as_handled()
+			event_window.set_input_as_handled()
 		elif button.pressed and button.button_index == MOUSE_BUTTON_RIGHT:
 			_cancel_transform()
-			get_viewport().set_input_as_handled()
+			event_window.set_input_as_handled()
 		elif button.pressed and button.button_index == MOUSE_BUTTON_MIDDLE:
 			# In a plane lock MMB swaps the plane; otherwise it picks the axis you point at
 			if not _cycle_plane_partner(camera):
 				_pick_axis_with_mmb(camera)
-			get_viewport().set_input_as_handled()
+			event_window.set_input_as_handled()
 		return
 
 	# Keys
 	var key_event := event as InputEventKey
 	if key_event != null and key_event.pressed and not key_event.echo:
 		if _handle_active_key(camera, key_event):
-			get_viewport().set_input_as_handled()
+			event_window.set_input_as_handled()
 
 
 # Continuous grab. Only the real cursor is moved: the transform is driven by the accumulated
@@ -273,7 +310,7 @@ func _wrap_mouse(mouse: Vector2) -> void:
 	warp_pending = true
 	warp_deadline_ms = Time.get_ticks_msec() + 150
 	# warp_mouse takes window pixels; the editor may scale its UI
-	Input.warp_mouse(get_viewport().get_final_transform() * target)
+	Input.warp_mouse(event_window.get_final_transform() * target)
 
 
 # True if any AnimationPlayer in the edited scene is currently playing.
@@ -484,12 +521,12 @@ func _input_reset_modal(event: InputEvent) -> bool:
 		return false
 	if key_event.echo:
 		if is_axis_key:
-			get_viewport().set_input_as_handled()
+			event_window.set_input_as_handled()
 			return true
 		return false
 
 	# Typing in a text field or hovering another panel: confirm and leave the event alone
-	var focus := get_viewport().gui_get_focus_owner()
+	var focus := event_window.gui_get_focus_owner()
 	if focus is LineEdit or focus is TextEdit or _get_hovered_viewport() == null:
 		_finish_reset(true)
 		return false
@@ -502,17 +539,17 @@ func _input_reset_modal(event: InputEvent) -> bool:
 		else:
 			reset_axes.append(axis)
 		_apply_reset()
-		get_viewport().set_input_as_handled()
+		event_window.set_input_as_handled()
 		return true
 
 	if keycode == KEY_ESCAPE:
 		_finish_reset(false)
-		get_viewport().set_input_as_handled()
+		event_window.set_input_as_handled()
 		return true
 
 	if keycode == KEY_ENTER or keycode == KEY_KP_ENTER or keycode == KEY_SPACE:
 		_finish_reset(true)
-		get_viewport().set_input_as_handled()
+		event_window.set_input_as_handled()
 		return true
 
 	# Any other key confirms; it then continues as normal input (Alt+R after Alt+G starts a new reset)

@@ -8,10 +8,10 @@ class_name UVIslandMaterialBuilder
 ## the material's own shader and only PREPEND a tiny UV transform to its
 ## vertex() function:
 ##
-##   * BaseMaterial3D / StandardMaterial3D / ORMMaterial3D: the shader Godot
-##     generates for that exact material is fetched from the RenderingServer
-##     (this is what the editor's "Convert to ShaderMaterial" does), every
-##     texture/parameter is carried over, then vertex() is patched.
+##   * BaseMaterial3D / StandardMaterial3D / ORMMaterial3D: an equivalent of
+##     the shader Godot generates is written from the material's properties,
+##     then vertex() is patched. Features it leaves out are reported as a
+##     warning (see unsupported_features()).
 ##   * ShaderMaterial (text shader): the user's code is patched as-is, all
 ##     parameters are kept.
 ##
@@ -105,19 +105,15 @@ static func _from_shader_material(sm: ShaderMaterial, uv_channel: int, warnings:
     return {"material": out, "mode": "shader", "warnings": warnings, "error": ""}
 
 static func _from_base_material(bm: BaseMaterial3D, uv_channel: int, warnings: PackedStringArray) -> Dictionary:
-    var converted := _convert_base_material(bm)
-    if not String(converted["error"]).is_empty():
-        warnings.append("Exact conversion failed (%s). Falling back to a simplified shader that only keeps albedo, roughness, metallic, emission and alpha." % converted["error"])
-        return _fallback(bm, uv_channel, warnings)
-    var out: ShaderMaterial = converted["material"]
+    var out := _convert_base_material(bm)
     var patched := patch_shader_code(out.shader.code, uv_channel)
     if not String(patched["error"]).is_empty():
-        warnings.append("Could not patch generated shader (%s). Using simplified fallback." % patched["error"])
-        return _fallback(bm, uv_channel, warnings)
+        return {"material": null, "mode": "base_material_3d", "warnings": warnings, "error": patched["error"]}
     out.shader.code = patched["code"]
     _finish(out, bm)
-    if bm.uv1_triplanar or bm.uv2_triplanar:
-        warnings.append("Material uses triplanar mapping; triplanar ignores mesh UVs, so island animation will have no visible effect on those textures.")
+    var lost := unsupported_features(bm)
+    if not lost.is_empty():
+        warnings.append("These material features are not carried over: %s. To keep them, use Godot's Convert to ShaderMaterial on the original first." % ", ".join(lost))
     return {"material": out, "mode": "base_material_3d", "warnings": warnings, "error": ""}
 
 static func _finish(out: ShaderMaterial, source: Material) -> void:
@@ -128,85 +124,189 @@ static func _finish(out: ShaderMaterial, source: Material) -> void:
     var arrays := make_default_arrays()
     push_arrays(out, arrays[0], arrays[1])
 
-## Uses the same route as the editor's "Convert to ShaderMaterial".
-static func _convert_base_material(bm: BaseMaterial3D) -> Dictionary:
-    var fail := func(msg: String) -> Dictionary:
-        return {"material": null, "error": msg}
-    for method in ["material_get_shader", "shader_get_code", "get_shader_parameter_list", "material_get_param"]:
-        if not RenderingServer.has_method(method):
-            return fail.call("RenderingServer.%s is not available" % method)
+## Features of a BaseMaterial3D that _convert_base_material() leaves out.
+static func unsupported_features(bm: BaseMaterial3D) -> PackedStringArray:
+    var lost := PackedStringArray()
+    var features := {
+        BaseMaterial3D.FEATURE_RIM: "rim", BaseMaterial3D.FEATURE_CLEARCOAT: "clearcoat",
+        BaseMaterial3D.FEATURE_ANISOTROPY: "anisotropy", BaseMaterial3D.FEATURE_HEIGHT_MAPPING: "height map",
+        BaseMaterial3D.FEATURE_SUBSURFACE_SCATTERING: "subsurface scattering",
+        BaseMaterial3D.FEATURE_SUBSURFACE_TRANSMITTANCE: "transmittance",
+        BaseMaterial3D.FEATURE_BACKLIGHT: "backlight", BaseMaterial3D.FEATURE_REFRACTION: "refraction",
+        BaseMaterial3D.FEATURE_DETAIL: "detail layer", BaseMaterial3D.FEATURE_BENT_NORMAL_MAPPING: "bent normal map",
+    }
+    for f in features:
+        if bm.get_feature(f):
+            lost.append(features[f])
+    if bm.uv1_triplanar or bm.uv2_triplanar:
+        lost.append("triplanar mapping (it ignores mesh UVs, so islands could not move)")
+    if bm.billboard_mode != BaseMaterial3D.BILLBOARD_DISABLED:
+        lost.append("billboard")
+    if bm.grow:
+        lost.append("grow")
+    if bm.proximity_fade_enabled:
+        lost.append("proximity fade")
+    if bm.distance_fade_mode != BaseMaterial3D.DISTANCE_FADE_DISABLED:
+        lost.append("distance fade")
+    if bm.stencil_mode != BaseMaterial3D.STENCIL_MODE_DISABLED:
+        lost.append("stencil")
+    if bm.fixed_size:
+        lost.append("fixed size")
+    if bm.use_point_size:
+        lost.append("point size")
+    if bm.use_particle_trails:
+        lost.append("particle trails")
+    if bm.albedo_texture_msdf:
+        lost.append("MSDF albedo")
+    if bm.alpha_antialiasing_mode != BaseMaterial3D.ALPHA_ANTIALIASING_OFF and bm.transparency in [
+            BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR, BaseMaterial3D.TRANSPARENCY_ALPHA_HASH]:
+        lost.append("alpha antialiasing")
+    return lost
 
-    var mat_rid := bm.get_rid()
-    var shader_rid: RID = RenderingServer.material_get_shader(mat_rid)
-    if not shader_rid.is_valid():
-        return fail.call("the material's shader has not been generated yet (make sure it is visible in the viewport, then retry)")
-    var code: String = RenderingServer.shader_get_code(shader_rid)
-    if code.strip_edges().is_empty():
-        return fail.call("generated shader code is empty")
-
-    # Texture parameters are stored as RIDs; map them back to Texture2D objects.
-    var textures := {}
-    for i in BaseMaterial3D.TEXTURE_MAX:
-        var tex := bm.get_texture(i as BaseMaterial3D.TextureParam)
-        if tex != null:
-            textures[tex.get_rid()] = tex
-
-    var out := ShaderMaterial.new()
-    var shader := Shader.new()
-    shader.code = code
-    out.shader = shader
-    for info in RenderingServer.get_shader_parameter_list(shader_rid):
-        var pname := String(info["name"])
-        if pname.begins_with("__"):
-            continue
-        var value = RenderingServer.material_get_param(mat_rid, pname)
-        if value == null:
-            continue
-        if typeof(value) == TYPE_RID:
-            if textures.has(value):
-                value = textures[value]
-            else:
-                continue
-        out.set_shader_parameter(pname, value)
-    out.render_priority = bm.render_priority
-    out.next_pass = bm.next_pass
-    return {"material": out, "error": ""}
-
-static func _fallback(bm: BaseMaterial3D, uv_channel: int, warnings: PackedStringArray) -> Dictionary:
-    var code := "\n".join([
-        "shader_type spatial;",
-        "uniform sampler2D albedo_texture : source_color, filter_linear_mipmap, repeat_enable;",
-        "uniform vec4 albedo_color : source_color = vec4(1.0);",
-        "uniform vec4 emission_color : source_color = vec4(0.0, 0.0, 0.0, 1.0);",
-        "uniform float roughness = 1.0;",
-        "uniform float metallic = 0.0;",
-        "void fragment() {",
-        "    vec4 t = texture(albedo_texture, UV) * albedo_color;",
-        "    ALBEDO = t.rgb;",
-        "    ALPHA = t.a;",
-        "    ROUGHNESS = roughness;",
-        "    METALLIC = metallic;",
-        "    EMISSION = emission_color.rgb;",
-        "}",
+## Writes the shader Godot generates for a BaseMaterial3D (same uniforms and
+## formulas as BaseMaterial3D::_update_shader in scene/resources/material.cpp).
+## Godot does not let scripts read the generated one.
+static func _convert_base_material(bm: BaseMaterial3D) -> ShaderMaterial:
+    var orm := bm is ORMMaterial3D
+    var filter: String = {
+        BaseMaterial3D.TEXTURE_FILTER_NEAREST: "filter_nearest",
+        BaseMaterial3D.TEXTURE_FILTER_LINEAR: "filter_linear",
+        BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS: "filter_nearest_mipmap",
+        BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS_ANISOTROPIC: "filter_nearest_mipmap_anisotropic",
+        BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC: "filter_linear_mipmap_anisotropic",
+    }.get(bm.texture_filter, "filter_linear_mipmap")
+    filter += ", repeat_enable" if bm.texture_repeat else ", repeat_disable"
+    var alpha := bm.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED or bm.shadow_to_opacity
+    var params := {"albedo": bm.albedo_color, "texture_albedo": bm.albedo_texture,
+        "uv1_scale": bm.uv1_scale, "uv1_offset": bm.uv1_offset,
+        "uv2_scale": bm.uv2_scale, "uv2_offset": bm.uv2_offset}
+    var u := PackedStringArray([
+        "uniform vec4 albedo : source_color;",
+        "uniform sampler2D texture_albedo : source_color, %s;" % filter,
+        "uniform vec3 uv1_scale;", "uniform vec3 uv1_offset;",
+        "uniform vec3 uv2_scale;", "uniform vec3 uv2_offset;",
     ])
-    var patched := patch_shader_code(code, uv_channel)
-    if not String(patched["error"]).is_empty():
-        return {"material": null, "mode": "fallback", "warnings": warnings, "error": patched["error"]}
-    var out := ShaderMaterial.new()
-    var shader := Shader.new()
-    shader.code = patched["code"]
-    out.shader = shader
-    out.set_shader_parameter("albedo_color", bm.albedo_color)
-    if bm.albedo_texture != null:
-        out.set_shader_parameter("albedo_texture", bm.albedo_texture)
+    var v := PackedStringArray()
+    var f := PackedStringArray(["vec4 albedo_tex = texture(texture_albedo, UV);"])
+
+    if bm.vertex_color_is_srgb:
+        v.append("if (!OUTPUT_IS_SRGB) { COLOR.rgb = mix(pow((COLOR.rgb + vec3(0.055)) * (1.0 / (1.0 + 0.055)), vec3(2.4)), COLOR.rgb * (1.0 / 12.92), lessThan(COLOR.rgb, vec3(0.04045))); }")
+    v.append("UV = UV * uv1_scale.xy + uv1_offset.xy;")
+    v.append("UV2 = UV2 * uv2_scale.xy + uv2_offset.xy;")
+
+    if bm.albedo_texture_force_srgb:
+        f.append("albedo_tex.rgb = mix(pow((albedo_tex.rgb + vec3(0.055)) * (1.0 / (1.0 + 0.055)), vec3(2.4)), albedo_tex.rgb * (1.0 / 12.92), lessThan(albedo_tex.rgb, vec3(0.04045)));")
+    if bm.vertex_color_use_as_albedo:
+        f.append("albedo_tex *= COLOR;")
+    f.append("ALBEDO = albedo.rgb * albedo_tex.rgb;")
+
+    if orm:
+        u.append("uniform sampler2D texture_orm : hint_roughness_g, %s;" % filter)
+        params["texture_orm"] = bm.orm_texture
+        f.append("vec4 orm_tex = texture(texture_orm, UV);")
+        f.append("ROUGHNESS = orm_tex.g;")
+        f.append("METALLIC = orm_tex.b;")
+    else:
+        u.append_array(["uniform float roughness;", "uniform float metallic;", "uniform float specular;",
+            "uniform vec4 metallic_texture_channel;", "uniform vec4 roughness_texture_channel;",
+            "uniform sampler2D texture_metallic : hint_default_white, %s;" % filter,
+            "uniform sampler2D texture_roughness : hint_roughness_%s, %s;" % [
+                ["r", "g", "b", "a", "gray"][bm.roughness_texture_channel], filter]])
+        params.merge({"roughness": bm.roughness, "metallic": bm.metallic, "specular": bm.metallic_specular,
+            "metallic_texture_channel": _channel(bm.metallic_texture_channel),
+            "roughness_texture_channel": _channel(bm.roughness_texture_channel),
+            "texture_metallic": bm.metallic_texture, "texture_roughness": bm.roughness_texture})
+        v.append("ROUGHNESS = roughness;")
+        f.append("METALLIC = dot(texture(texture_metallic, UV), metallic_texture_channel) * metallic;")
+        f.append("SPECULAR = specular;")
+        f.append("ROUGHNESS = dot(texture(texture_roughness, UV), roughness_texture_channel) * roughness;")
+
+    if bm.normal_enabled:
+        u.append_array(["uniform sampler2D texture_normal : hint_roughness_normal, %s;" % filter, "uniform float normal_scale;"])
+        params.merge({"texture_normal": bm.normal_texture, "normal_scale": bm.normal_scale})
+        f.append("NORMAL_MAP = texture(texture_normal, UV).rgb;")
+        f.append("NORMAL_MAP_DEPTH = normal_scale;")
+
     if bm.emission_enabled:
-        out.set_shader_parameter("emission_color", bm.emission)
-    out.set_shader_parameter("roughness", bm.roughness)
-    out.set_shader_parameter("metallic", bm.metallic)
+        u.append_array(["uniform sampler2D texture_emission : source_color, hint_default_black, %s;" % filter,
+            "uniform vec4 emission : source_color;", "uniform float emission_energy;"])
+        # The generated shader gets energy x nits with physical light units on.
+        var energy := bm.emission_energy_multiplier
+        if ProjectSettings.get_setting("rendering/lights_and_shadows/use_physical_light_units", false):
+            energy *= bm.emission_intensity
+        params.merge({"texture_emission": bm.emission_texture, "emission": bm.emission, "emission_energy": energy})
+        f.append("vec3 emission_tex = texture(texture_emission, %s).rgb;" % ("UV2" if bm.emission_on_uv2 else "UV"))
+        f.append("EMISSION = (emission.rgb %s emission_tex) * emission_energy;" % (
+            "+" if bm.emission_operator == BaseMaterial3D.EMISSION_OP_ADD else "*"))
+
+    if alpha:
+        f.append("ALPHA *= albedo.a * albedo_tex.a;")
+    if bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR:
+        u.append("uniform float alpha_scissor_threshold;")
+        params["alpha_scissor_threshold"] = bm.alpha_scissor_threshold
+        f.append("ALPHA_SCISSOR_THRESHOLD = alpha_scissor_threshold;")
+    elif bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_HASH:
+        u.append("uniform float alpha_hash_scale;")
+        params["alpha_hash_scale"] = bm.alpha_hash_scale
+        f.append("ALPHA_HASH_SCALE = alpha_hash_scale;")
+
+    if bm.ao_enabled:
+        u.append("uniform float ao_light_affect;")
+        params["ao_light_affect"] = bm.ao_light_affect
+        if orm:
+            f.append("AO = orm_tex.r;")
+        else:
+            u.append_array(["uniform sampler2D texture_ambient_occlusion : hint_default_white, %s;" % filter,
+                "uniform vec4 ao_texture_channel;"])
+            params.merge({"texture_ambient_occlusion": bm.ao_texture, "ao_texture_channel": _channel(bm.ao_texture_channel)})
+            f.append("AO = dot(texture(texture_ambient_occlusion, %s), ao_texture_channel);" % ("UV2" if bm.ao_on_uv2 else "UV"))
+        f.append("AO_LIGHT_AFFECT = ao_light_affect;")
+
+    var shader := Shader.new()
+    shader.code = "shader_type spatial;\nrender_mode %s;\n%s\nvoid vertex() {\n    %s\n}\nvoid fragment() {\n    %s\n}\n" % [
+        ", ".join(_render_modes(bm)), "\n".join(u), "\n    ".join(v), "\n    ".join(f)]
+    var out := ShaderMaterial.new()
+    out.shader = shader
+    for pname in params:
+        if params[pname] != null:
+            out.set_shader_parameter(pname, params[pname])
     out.render_priority = bm.render_priority
     out.next_pass = bm.next_pass
-    _finish(out, bm)
-    return {"material": out, "mode": "fallback", "warnings": warnings, "error": ""}
+    return out
+
+static func _channel(c: BaseMaterial3D.TextureChannel) -> Vector4:
+    return [Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0), Vector4(0, 0, 1, 0), Vector4(0, 0, 0, 1),
+        Vector4(0.333333, 0.333333, 0.333333, 0)][c]
+
+static func _render_modes(bm: BaseMaterial3D) -> PackedStringArray:
+    var m := PackedStringArray([
+        ["blend_mix", "blend_add", "blend_sub", "blend_mul", "blend_premul_alpha"][bm.blend_mode],
+        ["depth_draw_opaque", "depth_draw_always", "depth_draw_never"][bm.depth_draw_mode],
+        ["cull_back", "cull_front", "cull_disabled"][bm.cull_mode],
+        ["diffuse_burley", "diffuse_lambert", "diffuse_lambert_wrap", "diffuse_toon"][bm.diffuse_mode],
+        ["specular_schlick_ggx", "specular_toon", "specular_disabled"][bm.specular_mode],
+    ])
+    if bm.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED:
+        m.append("unshaded")
+    elif bm.shading_mode == BaseMaterial3D.SHADING_MODE_PER_VERTEX:
+        m.append("vertex_lighting")
+    if bm.no_depth_test:
+        m.append("depth_test_disabled")
+    elif bm.depth_test == BaseMaterial3D.DEPTH_TEST_INVERTED:
+        m.append("depth_test_inverted")
+    if bm.disable_receive_shadows:
+        m.append("shadows_disabled")
+    if bm.disable_ambient_light:
+        m.append("ambient_light_disabled")
+    if bm.shadow_to_opacity:
+        m.append("shadow_to_opacity")
+    if bm.disable_fog:
+        m.append("fog_disabled")
+    if bm.disable_specular_occlusion:
+        m.append("specular_occlusion_disabled")
+    if bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_DEPTH_PRE_PASS:
+        m.append("depth_prepass_alpha")
+    return m
 
 # ------------------------------------------------------------ shader patch
 

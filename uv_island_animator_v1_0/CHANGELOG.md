@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+* Fixed three script errors that kept the addon from loading (Godot 4.7.2 and 4.8).
+* Standard / ORM materials: Godot does not let scripts read the shader it generates, so an equivalent one is written from the material's properties (textures, channels, normal, ORM, AO, emission, UV scale/offset, transparency, culling, shading modes). Features it leaves out (clearcoat, rim, triplanar...) are listed in a warning.
+* Detect and Bake work on built-in meshes (BoxMesh, SphereMesh...).
+* Tests: a test stopped by a script error now counts as failed.
+
 ## 1.0.0
 * Multi-surface meshes: islands carry their surface; each surface gets its own patched material.
 * Vertices shared by two islands are split during bake instead of refusing to bake.

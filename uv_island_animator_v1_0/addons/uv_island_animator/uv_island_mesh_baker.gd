@@ -37,12 +37,28 @@ static func get_bake_info(mesh: Mesh) -> Dictionary:
         return mesh.get_meta(META_KEY)
     return {}
 
+## surface_get_format() and surface_get_primitive_type() only exist on ArrayMesh.
+## Other meshes (BoxMesh, SphereMesh...) are asked through the RenderingServer.
+static func surface_format_of(mesh: Mesh, surface: int) -> int:
+    if mesh is ArrayMesh:
+        return (mesh as ArrayMesh).surface_get_format(surface)
+    return int(RenderingServer.mesh_get_surface(mesh.get_rid(), surface).get("format", 0))
+
+static func primitive_type_of(mesh: Mesh, surface: int) -> Mesh.PrimitiveType:
+    if mesh is ArrayMesh:
+        return (mesh as ArrayMesh).surface_get_primitive_type(surface)
+    if mesh is PointMesh:
+        return Mesh.PRIMITIVE_POINTS
+    if mesh is PrimitiveMesh:
+        return Mesh.PRIMITIVE_TRIANGLES
+    return int(RenderingServer.mesh_get_surface(mesh.get_rid(), surface).get("primitive", Mesh.PRIMITIVE_TRIANGLES)) as Mesh.PrimitiveType
+
 ## True if some surface already has CUSTOM0 data that was not written by us.
 static func has_foreign_custom0(mesh: Mesh) -> bool:
     if mesh == null or is_baked(mesh):
         return false
     for s in mesh.get_surface_count():
-        if mesh.surface_get_format(s) & Mesh.ARRAY_FORMAT_CUSTOM0 != 0:
+        if surface_format_of(mesh, s) & Mesh.ARRAY_FORMAT_CUSTOM0 != 0:
             return true
     return false
 
@@ -77,7 +93,7 @@ static func bake(mesh: Mesh, islands: Array[UVIsland], uv_channel: int = 0, over
 
     for surface in mesh.get_surface_count():
         var arrays: Array = mesh.surface_get_arrays(surface)
-        var format := mesh.surface_get_format(surface)
+        var format := surface_format_of(mesh, surface)
         var verts = arrays[Mesh.ARRAY_VERTEX]
         if verts == null or verts.is_empty():
             errors.append("Surface %d has no vertices." % surface)
@@ -147,7 +163,7 @@ static func bake(mesh: Mesh, islands: Array[UVIsland], uv_channel: int = 0, over
         for shift in [Mesh.ARRAY_FORMAT_CUSTOM1_SHIFT, Mesh.ARRAY_FORMAT_CUSTOM2_SHIFT, Mesh.ARRAY_FORMAT_CUSTOM3_SHIFT]:
             flags |= format & (Mesh.ARRAY_FORMAT_CUSTOM_MASK << shift)
 
-        out.add_surface_from_arrays(mesh.surface_get_primitive_type(surface), arrays, blend_arrays, {}, flags)
+        out.add_surface_from_arrays(primitive_type_of(mesh, surface), arrays, blend_arrays, {}, flags)
         var out_index := out.get_surface_count() - 1
         out.surface_set_material(out_index, mesh.surface_get_material(surface))
         if src_am != null:

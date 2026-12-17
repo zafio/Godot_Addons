@@ -30,6 +30,7 @@ Repeat X/Y/Z to step through:
 The plane pairs your axis with the other axis that faces the camera (front view: X, X = XY).
 
 ## Notes
+- Works in a floating 3D editor window too (Godot 4.8).
 - A gizmo under the selection shows GLOBAL/LOCAL and the locked axes.
 - The cursor wraps at the viewport edges so you can drag indefinitely (`CONTINUOUS_GRAB`).
 - S is ignored while an AnimationPlayer plays, so Godot's animation Stop still works (`YIELD_S_TO_ANIMATION`).

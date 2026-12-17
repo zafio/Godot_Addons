@@ -15,11 +15,16 @@ extends EditorPlugin
 ## The Profiler rebuilds its list every time it updates, so the filter is
 ## applied again after each rebuild. Nothing in the profiler's data changes:
 ## rows are only hidden, and unhidden when the filter is cleared.
+##
+## Godot 4.8 lets you fold categories: a folded one opens when it has matches,
+## and folds again when the filter is cleared.
 
 enum Show { ALL, CHECKED, SELECTED_SCRIPTS }
 
 ## One entry per Profiler found (there's one per debugger session tab):
-## {profiler, tree, bar, search, show, count, root_id}
+## {profiler, tree, bar, search, show, count, root_id, opened}
+## opened: category signature -> true if we unfolded it for the current filter,
+## false if it was already open. Each is opened once, so you can fold it again.
 var _bars: Array = []
 var _scan_ms := 0
 
@@ -141,11 +146,11 @@ func _add_bar(profiler: Node) -> Dictionary:
 
 	var b := {
 		profiler = profiler, tree = tree, box = vb, split = split, index = index,
-		search = search, show = show, count = count, root_id = 0,
+		search = search, show = show, count = count, root_id = 0, opened = {},
 	}
-	search.text_changed.connect(func(_t: String) -> void: _apply(b))
+	search.text_changed.connect(func(_t: String) -> void: _filter_changed(b))
 	search.gui_input.connect(func(e: InputEvent) -> void: _on_search_input(e, b))
-	show.item_selected.connect(func(_i: int) -> void: _apply(b))
+	show.item_selected.connect(func(_i: int) -> void: _filter_changed(b))
 	# Unticking a row while showing Checked hides it right away.
 	tree.item_edited.connect(func() -> void: _apply.call_deferred(b))
 	_apply(b)
@@ -156,6 +161,7 @@ func _add_bar(profiler: Node) -> Dictionary:
 func _remove_bar(b: Dictionary) -> void:
 	if is_instance_valid(b.tree):
 		_show_all(b.tree.get_root())
+		_refold(b)
 		if is_instance_valid(b.split):
 			b.tree.reparent(b.split, false)
 			b.split.move_child(b.tree, b.index)
@@ -167,17 +173,33 @@ func _on_search_input(e: InputEvent, b: Dictionary) -> void:
 	var k := e as InputEventKey
 	if k and k.pressed and k.keycode == KEY_ESCAPE and not b.search.text.is_empty():
 		b.search.clear()
-		_apply(b)
+		_filter_changed(b)
 		b.search.accept_event()
 
 
 func _on_selection_changed() -> void:
 	for b in _bars:
 		if is_instance_valid(b.show) and b.show.get_selected_id() == Show.SELECTED_SCRIPTS:
-			_apply(b)
+			_filter_changed(b)
 
 
 # ---------------------------------------------------------------- Filtering
+
+func _filter_changed(b: Dictionary) -> void:
+	_refold(b)
+	_apply(b)
+
+
+## Folds the categories we opened again.
+func _refold(b: Dictionary) -> void:
+	var root: TreeItem = b.tree.get_root() if is_instance_valid(b.tree) else null
+	var category := root.get_first_child() if root else null
+	while category:
+		if b.opened.get(category.get_metadata(0), false):
+			category.collapsed = true
+		category = category.get_next()
+	b.opened.clear()
+
 
 func _apply(b: Dictionary) -> void:
 	if not is_instance_valid(b.tree):
@@ -189,6 +211,7 @@ func _apply(b: Dictionary) -> void:
 	var text: String = b.search.text.strip_edges()
 	var mode: int = b.show.get_selected_id()
 	var scripts := _selected_scripts() if mode == Show.SELECTED_SCRIPTS else {}
+	var filtering := not text.is_empty() or mode != Show.ALL
 	var shown := 0
 	var total := 0
 	var category := root.get_first_child()
@@ -212,8 +235,11 @@ func _apply(b: Dictionary) -> void:
 		if not cat_ok and mode != Show.SELECTED_SCRIPTS and (text.is_empty() or cat_text_hit):
 			cat_ok = _passes_mode(category, mode, scripts)
 		category.visible = cat_ok
+		var sig: Variant = category.get_metadata(0)
+		if filtering and any and not b.opened.has(sig):
+			b.opened[sig] = category.collapsed
+			category.collapsed = false
 		category = category.get_next()
-	var filtering := not text.is_empty() or mode != Show.ALL
 	b.count.text = "%d / %d" % [shown, total] if filtering else ""
 
 

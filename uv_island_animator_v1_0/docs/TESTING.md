@@ -13,10 +13,10 @@ baker (ids, shared-vertex split, blend shapes/names), shader patcher, key builde
 
 ## 2. Things that need the editor (not covered by the headless tests)
 
-Run these once on 4.7.2 before trusting a release:
+Run these once on 4.7.2 and 4.8 before trusting a release:
 
 - [ ] Plugin enables with no errors in the Output panel.
-- [ ] Material install on a `StandardMaterial3D` with albedo + normal + ORM + emission: looks identical before and after (compare screenshots). If the dock warns "Exact conversion failed", note the reason.
+- [ ] Material install on a `StandardMaterial3D` with albedo + normal + ORM + emission: looks identical before and after (compare screenshots). Features the dock lists as not carried over are expected to differ.
 - [ ] Same for a hand-written spatial `ShaderMaterial`.
 - [ ] Setting a track's `offset` moves only that island.
 - [ ] Vec4 arrays: if uniforms don't update, flip `USE_COLOR_ARRAY` to `true` in `uv_island_material_builder.gd`.

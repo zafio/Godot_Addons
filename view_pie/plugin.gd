@@ -161,6 +161,8 @@ void fragment() {
 """
 
 var _pie: Control
+var _input_relay: InputRelay
+var _event_window: Viewport     # window the event being handled came from
 var _pie_open := false
 var _pie_click_mode := false
 var _pie_opened_ms := 0
@@ -222,6 +224,11 @@ func _enter_tree() -> void:
 
 	_pie = PieMenu.new()
 	EditorInterface.get_base_control().add_child(_pie)
+	var editor := _node3d_editor()
+	if editor:
+		_input_relay = InputRelay.new()
+		_input_relay.plugin = self
+		editor.add_child(_input_relay)
 
 	scene_changed.connect(_on_scene_changed)
 	get_tree().node_added.connect(_on_node_added)
@@ -235,6 +242,8 @@ func _enter_tree() -> void:
 
 
 func _exit_tree() -> void:
+	if is_instance_valid(_input_relay):
+		_input_relay.queue_free()
 	if _pie == null:
 		return
 	_close_pie()
@@ -267,6 +276,34 @@ func _exit_tree() -> void:
 # Input
 
 func _unhandled_key_input(event: InputEvent) -> void:
+	handle_unhandled_key(event, get_viewport())
+
+
+func _input(event: InputEvent) -> void:
+	handle_input(event, get_viewport())
+
+
+# Since Godot 4.8 the 3D editor can float in its own window, whose input never
+# reaches the plugin (it lives in the main window). This node sits inside the 3D
+# editor, so it moves along with it, and passes on the input of other windows.
+class InputRelay extends Node:
+	var plugin: EditorPlugin
+
+	func _elsewhere() -> bool:
+		return is_instance_valid(plugin) and plugin.is_inside_tree() and get_viewport() != plugin.get_viewport()
+
+	func _input(event: InputEvent) -> void:
+		if _elsewhere():
+			plugin.handle_input(event, get_viewport())
+
+	func _unhandled_key_input(event: InputEvent) -> void:
+		if _elsewhere():
+			plugin.handle_unhandled_key(event, get_viewport())
+
+
+## window: the one the event came from (the main window, or a floating 3D editor's).
+func handle_unhandled_key(event: InputEvent, window: Viewport) -> void:
+	_event_window = window
 	# Unhandled stage: text fields, and other tools that use Z (e.g. an
 	# axis lock during a transform), get the key first.
 	if _pie == null or _pie_open:
@@ -283,15 +320,16 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		if vp < 0 or Input.get_mouse_button_mask() != 0:
 			return
 		_open_pie(vp, k)
-		get_viewport().set_input_as_handled()
+		_event_window.set_input_as_handled()
 	elif revert_sc and revert_sc.matches_event(k):
 		if not _is_3d_editor_visible():
 			return
 		_revert_all()
-		get_viewport().set_input_as_handled()
+		_event_window.set_input_as_handled()
 
 
-func _input(event: InputEvent) -> void:
+func handle_input(event: InputEvent, window: Viewport) -> void:
+	_event_window = window
 	if _pie == null:
 		return
 	if not _pie_open:
@@ -300,16 +338,16 @@ func _input(event: InputEvent) -> void:
 		if _swallow_lmb_release and event is InputEventMouseButton \
 				and event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
 			_swallow_lmb_release = false
-			get_viewport().set_input_as_handled()
+			_event_window.set_input_as_handled()
 		return
 
 	if event is InputEventMouseMotion:
 		_pie.update_hover()
-		get_viewport().set_input_as_handled()
+		_event_window.set_input_as_handled()
 
 	elif event is InputEventKey:
 		var k := event as InputEventKey
-		get_viewport().set_input_as_handled()
+		_event_window.set_input_as_handled()
 		if k.echo:
 			return
 		if k.pressed and k.keycode == KEY_ESCAPE:
@@ -328,7 +366,7 @@ func _input(event: InputEvent) -> void:
 
 	elif event is InputEventMouseButton:
 		var b := event as InputEventMouseButton
-		get_viewport().set_input_as_handled()
+		_event_window.set_input_as_handled()
 		if not b.pressed:
 			return
 		if b.button_index == MOUSE_BUTTON_LEFT:
@@ -356,7 +394,14 @@ func _open_pie(vp: int, k: InputEventKey) -> void:
 	_pie_opened_ms = Time.get_ticks_msec()
 	_pie_click_mode = false
 	_pie_open = true
-	_pie.open(_pie.get_parent().get_local_mouse_position(), _pie_items())
+	# Drawn in the window the viewport is in (4.8: the 3D editor can float).
+	var window := EditorInterface.get_editor_viewport_3d(vp).get_parent().get_window()
+	if window != EditorInterface.get_base_control().get_window():
+		_pie.theme = EditorInterface.get_editor_theme()
+		_pie.reparent(window, false)
+		window.close_requested.connect(_close_pie, CONNECT_ONE_SHOT)
+	_pie.open(_pie.get_viewport().get_mouse_position() if _pie.get_parent() is Window \
+		else _pie.get_parent().get_local_mouse_position(), _pie_items())
 
 
 func _close_pie() -> void:
@@ -364,6 +409,12 @@ func _close_pie() -> void:
 	_pie_click_mode = false
 	if _pie:
 		_pie.close()
+		var window := _pie.get_parent() as Window
+		if window:
+			if window.close_requested.is_connected(_close_pie):
+				window.close_requested.disconnect(_close_pie)
+			_pie.theme = null
+			_pie.reparent(EditorInterface.get_base_control(), false)
 
 
 func _pie_items() -> Array:

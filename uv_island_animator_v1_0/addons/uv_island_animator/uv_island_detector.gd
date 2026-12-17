@@ -28,7 +28,7 @@ static func detect_with_report(mesh: Mesh, uv_channel: int = 0) -> Dictionary:
 
     var next_id := 0
     for surface in mesh.get_surface_count():
-        if mesh.surface_get_primitive_type(surface) != Mesh.PRIMITIVE_TRIANGLES:
+        if UVIslandMeshBaker.primitive_type_of(mesh, surface) != Mesh.PRIMITIVE_TRIANGLES:
             warnings.append("Surface %d is not a triangle list; skipped." % surface)
             continue
 
@@ -109,7 +109,7 @@ static func detect_with_report(mesh: Mesh, uv_channel: int = 0) -> Dictionary:
             var max_uv := Vector2(-INF, -INF)
             for f in faces:
                 for c in 3:
-                    var p_index := f * 3 + c
+                    var p_index: int = f * 3 + c
                     var vi: int = indices[p_index] if has_index else p_index
                     seen[vi] = true
                     var uv: Vector2 = uvs[vi]
