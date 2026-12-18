@@ -20,7 +20,9 @@ extends Node
 ##                 or Scene tree (also the filter button next to Auto Key);
 ##                 press again to show all tracks. Clicking a key keeps the
 ##                 list (Godot's own filter emptied it, since the key in the
-##                 Inspector clears the node selection).
+##                 Inspector clears the node selection). A control that a
+##                 script says drives other nodes (an IK target → its limb's
+##                 joints, see _selected_nodes) shows their tracks too.
 ##   Auto Key      (the red-dot button next to "Add Track") while on, every
 ##                 change you make in the viewport or Inspector to an animated
 ##                 property (moving / rotating / scaling a node, editing a
@@ -532,9 +534,41 @@ func _set_sel_filter(on: bool) -> void:
 
 func _selected_ids() -> Dictionary:
 	var ids := {}
-	for n in EditorInterface.get_selection().get_selected_nodes():
+	for n in _selected_nodes():
 		ids[n.get_instance_id()] = true
 	return ids
+
+
+## The selected nodes plus the nodes they drive. A @tool script on a selected
+## node or one of its parents (up to the edited scene's root) can define
+## `superscrubber_driven_nodes(node: Node) -> Array`: the nodes whose tracks
+## `node` keys (e.g. an IK target → the limb's joints), so the filter, Q / E
+## and keying with a selected control work on those tracks too.
+func _selected_nodes() -> Array:
+	var out: Array = []
+	var seen := {}
+	var top := EditorInterface.get_edited_scene_root()
+	for n: Node in EditorInterface.get_selection().get_selected_nodes():
+		_add_node(out, seen, n)
+		var a: Node = n
+		while a != null:
+			if a.has_method(&"superscrubber_driven_nodes"):
+				var driven = a.call(&"superscrubber_driven_nodes", n)
+				if driven is Array:
+					for d in driven:
+						if d is Node and is_instance_valid(d):
+							_add_node(out, seen, d)
+			if a == top:
+				break
+			a = a.get_parent()
+	return out
+
+
+static func _add_node(out: Array, seen: Dictionary, n: Node) -> void:
+	var id := n.get_instance_id()
+	if not seen.has(id):
+		seen[id] = true
+		out.append(n)
 
 
 ## Hides the rows (and node groups) of tracks whose node isn't in the filter.
@@ -668,7 +702,7 @@ func _jump_tracks(anim: Animation, player: AnimationPlayer) -> Array:
 	var root := player.get_node_or_null(player.root_node)
 	if root == null:
 		return all
-	var selected := EditorInterface.get_selection().get_selected_nodes()
+	var selected := _selected_nodes()
 	var out: Array = []
 	for i: int in all:
 		var n := _track_node(anim, i, root)
@@ -1477,7 +1511,7 @@ func _build_key_plan(t: float, auto: bool = false) -> Dictionary:
 
 	# 3. Fallback: all tracks of selected nodes.
 	if jobs.is_empty() and not auto:
-		var selected := EditorInterface.get_selection().get_selected_nodes()
+		var selected := _selected_nodes()
 		for i in anim.get_track_count():
 			if anim.track_is_compressed(i):
 				continue
