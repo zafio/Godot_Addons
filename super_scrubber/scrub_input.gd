@@ -15,7 +15,9 @@ extends Node
 ##                 hold X/Y/Z to limit to one axis.
 ##   Q / E         jump the playhead to the previous / next keyframe of the
 ##                 selected track or keys, else of the selected node(s), else
-##                 of the whole animation. Hold to keep stepping.
+##                 of the whole animation. Hold to keep stepping. A fresh
+##                 press at the last key wraps to the first (E) and at the
+##                 first to the last (Q); holding stops at the end.
 ##   Ctrl+F        show only the tracks of the nodes selected in the viewport
 ##                 or Scene tree (also the filter button next to Auto Key);
 ##                 press again to show all tracks. Clicking a key keeps the
@@ -26,7 +28,7 @@ extends Node
 ##                 In the curve (Bezier) view the other curves are hidden
 ##                 (their eye icons); turning the filter off shows every
 ##                 curve again, also ones hidden by hand.
-##   Auto Key      (the red-dot button next to "Add Track") while on, every
+##   Auto Key      (the red-dot button after the play buttons) while on, every
 ##                 change you make in the viewport or Inspector to an animated
 ##                 property (moving / rotating / scaling a node, editing a
 ##                 value) is keyed at the playhead straight away, like
@@ -302,7 +304,13 @@ func _ensure_nodes() -> bool:
 				if menu:
 					_add_track_hb = c
 					_add_track_btn = menu
-					_filter_edit = _find_class_typed(c, LineEdit)
+					# A direct child: searching deeper found a LineEdit inside
+					# the Add Track menu's popup first.
+					_filter_edit = null
+					for e in c.get_children():
+						if e is LineEdit:
+							_filter_edit = e
+							break
 				else:
 					_len_hb = c
 	if _frame and not _frame.value_changed.is_connected(_on_frame_changed):
@@ -747,10 +755,10 @@ func _handle_jump(k: InputEventKey, dir: int) -> void:
 	if not _can_handle():
 		return
 	get_viewport().set_input_as_handled()
-	_jump_to_key(dir)
+	_jump_to_key(dir, not k.echo)
 
 
-func _jump_to_key(dir: int) -> void:
+func _jump_to_key(dir: int, can_wrap := true) -> void:
 	var player := _find_player()
 	if player == null:
 		return
@@ -762,6 +770,10 @@ func _jump_to_key(dir: int) -> void:
 	var now: float = _frame.value
 	var best := 0.0
 	var found := false
+	# Past the last key E wraps round to the first, and before the first Q
+	# wraps to the last (Blender's jump stops instead).
+	var wrap := 0.0
+	var any := false
 	for track: int in _jump_tracks(anim, player):
 		for k in anim.track_get_key_count(track):
 			var t := anim.track_get_key_time(track, k)
@@ -769,6 +781,12 @@ func _jump_to_key(dir: int) -> void:
 			if ahead and (not found or (t < best if dir > 0 else t > best)):
 				best = t
 				found = true
+			if not any or (t < wrap if dir > 0 else t > wrap):
+				wrap = t
+				any = true
+	if not found and can_wrap and any and absf(wrap - now) > JUMP_EPS:
+		best = wrap
+		found = true
 	if found:
 		_timeline.emit_signal(&"timeline_changed", best, false)
 
@@ -1965,8 +1983,13 @@ func _auto_key_now() -> void:
 
 
 func _add_auto_button() -> void:
-	if not is_instance_valid(_add_track_hb):
+	# In the panel's top toolbar, after the play buttons. They used to sit
+	# beside Add Track, but Godot sizes the track-name column for its own
+	# Add Track button and Filter Tracks box only, so they pushed the box out
+	# over the timeline.
+	if not is_instance_valid(_btn_play_from):
 		return
+	var bar := _btn_play_from.get_parent()
 	if is_instance_valid(_auto_btn):
 		_auto_btn.queue_free()
 	_auto_btn = Button.new()
@@ -1980,8 +2003,8 @@ func _add_auto_button() -> void:
 	_auto_key = bool(EditorInterface.get_editor_settings().get_project_metadata("super_scrubber", "auto_key", false))
 	_auto_btn.button_pressed = _auto_key
 	_auto_btn.toggled.connect(_set_auto_key)
-	_add_track_hb.add_child(_auto_btn)
-	_add_track_hb.move_child(_auto_btn, 0)
+	bar.add_child(_auto_btn)
+	bar.move_child(_auto_btn, _btn_play_from.get_index() + 1)
 	if is_instance_valid(_filter_btn):
 		_filter_btn.queue_free()
 	_filter_btn = Button.new()
@@ -1992,8 +2015,8 @@ func _add_auto_button() -> void:
 	_filter_btn.tooltip_text = "Show only the tracks of the selected nodes (SuperScrubber, Ctrl+F over the panel by default). Clicking a key keeps the list; select other nodes to change it."
 	_filter_btn.button_pressed = _sel_filter
 	_filter_btn.toggled.connect(_set_sel_filter)
-	_add_track_hb.add_child(_filter_btn)
-	_add_track_hb.move_child(_filter_btn, 1)
+	bar.add_child(_filter_btn)
+	bar.move_child(_filter_btn, _auto_btn.get_index() + 1)
 
 
 ## The record dot, white so the button's icon colours tint it. An icon rather than
