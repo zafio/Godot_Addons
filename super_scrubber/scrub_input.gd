@@ -23,6 +23,9 @@ extends Node
 ##                 Inspector clears the node selection). A control that a
 ##                 script says drives other nodes (an IK target → its limb's
 ##                 joints, see _selected_nodes) shows their tracks too.
+##                 In the curve (Bezier) view the other curves are hidden
+##                 (their eye icons); turning the filter off shows every
+##                 curve again, also ones hidden by hand.
 ##   Auto Key      (the red-dot button next to "Add Track") while on, every
 ##                 change you make in the viewport or Inspector to an animated
 ##                 property (moving / rotating / scaling a node, editing a
@@ -110,6 +113,17 @@ var _sel_filter_ids := {}
 var _filter_btn: Button
 var _row_paths := {}
 var _hidden_rows := {}
+# The filter re-runs only when something changed (rows rebuilt, selection,
+# another animation), plus a check every FILTER_RECHECK_MS: run every frame
+# it walked every row of the panel, laggy on clips with many curves.
+var _filter_dirty := true
+var _filter_ms := 0
+var _filter_anim_id := 0
+const FILTER_RECHECK_MS := 500
+# The curve (Bezier) view's hidden curves we set: animation instance id and
+# the track indices hidden, or empty when we haven't touched it.
+var _bezier_hidden := {}
+var _bezier_hidden_anim := 0
 var _find_ms := 0
 var _len_hb: Control
 
@@ -195,6 +209,13 @@ func _ready() -> void:
 		inspector.edited_object_changed.connect(_on_inspector_object_changed)
 		_inspector_connected = true
 	EditorInterface.get_selection().selection_changed.connect(_on_selection_changed)
+	get_tree().node_added.connect(_on_node_added)
+
+
+## Rows of the track editor rebuilt: the filter has to look again.
+func _on_node_added(n: Node) -> void:
+	if _sel_filter and is_instance_valid(_track_editor) and _track_editor.is_ancestor_of(n):
+		_filter_dirty = true
 
 
 func shutdown() -> void:
@@ -221,6 +242,8 @@ func shutdown() -> void:
 	_watch_history(null)
 	if EditorInterface.get_selection().selection_changed.is_connected(_on_selection_changed):
 		EditorInterface.get_selection().selection_changed.disconnect(_on_selection_changed)
+	if is_inside_tree() and get_tree().node_added.is_connected(_on_node_added):
+		get_tree().node_added.disconnect(_on_node_added)
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +549,7 @@ func _set_sel_filter(on: bool) -> void:
 	if is_instance_valid(_filter_btn) and _filter_btn.button_pressed != on:
 		_filter_btn.set_pressed_no_signal(on)
 	if on:
+		_filter_dirty = true
 		_apply_sel_filter()
 	else:
 		_clear_sel_filter()
@@ -583,6 +607,11 @@ func _apply_sel_filter() -> void:
 	var anim := player.get_animation(player.assigned_animation)
 	if root == null or anim == null:
 		return
+	_filter_dirty = false
+	if anim.get_instance_id() != _filter_anim_id:
+		_filter_anim_id = anim.get_instance_id()
+		_filter_dirty = true # the new animation's rows may still be coming
+	_filter_bezier(anim, root)
 	var paths := {}
 	for i in anim.get_track_count():
 		paths[str(anim.track_get_path(i))] = true
@@ -596,6 +625,7 @@ func _apply_sel_filter() -> void:
 		if p == "" or not paths.has(p):
 			p = _row_path(r, paths, nl) if r.size.y > 0.0 else ""
 			if p == "":
+				_filter_dirty = true
 				continue # not laid out yet: next frame
 			_row_paths[rid] = p
 		var node := root.get_node_or_null(NodePath(NodePath(p).get_concatenated_names()))
@@ -626,7 +656,71 @@ func _hide_row(c: Control, off: bool) -> void:
 		c.visible = true
 
 
+## The curve (Bezier) view: hide the curves of nodes not in the filter.
+## Godot's view has its own hidden-curve list (the eye icons), not the track
+## rows; scripts can call its `_hide_track(index)`, and
+## `_update_hidden_tracks_after(index)` (shows `index` and moves the later
+## indices down one), so calling that on 0 track-count times empties it.
+func _filter_bezier(anim: Animation, root: Node) -> void:
+	var view := _bezier_view()
+	if view == null:
+		return
+	var want := {}
+	for i in anim.get_track_count():
+		if anim.track_get_type(i) != Animation.TYPE_BEZIER:
+			continue
+		var node := root.get_node_or_null(NodePath(anim.track_get_path(i).get_concatenated_names()))
+		if node == null or not _sel_filter_ids.has(node.get_instance_id()):
+			want[i] = true
+	if want == _bezier_hidden and anim.get_instance_id() == _bezier_hidden_anim:
+		return
+	# (Godot keeps the list across animations: clear past the old one's too.)
+	var span := anim.get_track_count()
+	for i: int in _bezier_hidden:
+		span = maxi(span, i + 1)
+	_show_all_curves(view, span)
+	for i: int in want:
+		view.call(&"_hide_track", i)
+	_bezier_hidden = want
+	_bezier_hidden_anim = anim.get_instance_id()
+	view.queue_redraw()
+
+
+func _show_all_curves(view: Control, tracks: int) -> void:
+	for i in tracks + 1:
+		view.call(&"_update_hidden_tracks_after", 0)
+
+
+var _bezier_view_node: Control
+func _bezier_view() -> Control:
+	if is_instance_valid(_bezier_view_node):
+		return _bezier_view_node
+	if not is_instance_valid(_ape):
+		return null
+	var found := _find_all(_ape, "AnimationBezierTrackEdit")
+	if found.is_empty():
+		return null
+	var v := found[0] as Control
+	if not (v.has_method(&"_hide_track") and v.has_method(&"_update_hidden_tracks_after")):
+		return null
+	_bezier_view_node = v
+	return v
+
+
 func _clear_sel_filter() -> void:
+	if not _bezier_hidden.is_empty():
+		var view := _bezier_view()
+		var player := _find_player() if _nodes_ok() else null
+		if view:
+			var span := 0
+			for i: int in _bezier_hidden:
+				span = maxi(span, i + 1)
+			if player and player.has_animation(player.assigned_animation):
+				span = maxi(span, player.get_animation(player.assigned_animation).get_track_count())
+			_show_all_curves(view, span)
+			view.queue_redraw()
+		_bezier_hidden = {}
+		_bezier_hidden_anim = 0
 	for id in _hidden_rows:
 		var c := instance_from_id(id) as Control
 		if c and is_instance_valid(c):
@@ -725,7 +819,10 @@ func _process(delta: float) -> void:
 	_auto_key_tick()
 	_speed_ui_tick()
 	if _sel_filter:
-		_apply_sel_filter()
+		var now_f := Time.get_ticks_msec()
+		if _filter_dirty or now_f - _filter_ms > FILTER_RECHECK_MS:
+			_filter_ms = now_f
+			_apply_sel_filter()
 	# Keep selection-mirror signal connections on (rebuilt) track rows.
 	var now := Time.get_ticks_msec()
 	if now - _rows_check_ms > 250 and not _g_down:
@@ -1941,6 +2038,7 @@ func _on_selection_changed() -> void:
 		var ids := _selected_ids()
 		if not ids.is_empty():
 			_sel_filter_ids = ids
+			_filter_dirty = true
 
 
 # ---------------------------------------------------------------------------
